@@ -794,6 +794,38 @@ refuses a configuration that tries (TR-CORE-05).
   [operations.md](operations.md#reverse-proxy-and-tls)). Browser pages of other origins are
   refused unless listed in `[server] cors_origins`.
 
+### Access by relationship
+
+*Preview, off by default.* Subject patterns say which subjects a principal could ever use. With
+`[access] authorizer = "rebac"` an agent or a user also needs a
+[relationship](api.md#relationships) to the subject: Ana treats this patient, directly or as a
+member of a team. Everything in the sections above still applies; relationships only take away.
+
+1. Name what each relation gives, and the subjects that need one
+   ([configuration.md](configuration.md#access)). Without a named relation the service doesn't start.
+2. Record the relationships (`POST /v1/relationships`). Do this first: with an empty record only
+   administrators get to the subjects.
+3. Set `authorizer = "rebac"` and restart.
+
+| Who | What they need |
+|---|---|
+| a user, or an agent that acts for nobody | a relationship of their own |
+| an agent that acts for a user | the user's relationship; its own don't count. The user's limits (tenant, subjects, kinds, labels, a disabled principal) are added to the agent's (ACC-09) |
+| a user asking about themselves | nothing |
+| a principal in `exempt`, acting for nobody | nothing: its subject patterns bound it |
+| an administrator | nothing |
+
+- **An ended relationship stops counting** at once in the process that ended it, and in every other
+  one within about a second (ACC-03). A caller that must be sure sends the change's number as
+  `x-memhouse-relationships`.
+- **It fails closed.** If the relationships can't be read, the call is answered `503`.
+- **Forgetting everything of a user, an agent or a source** reaches subjects the caller may have no
+  relationship to, so only an administrator can do it.
+- **The explanation of a recall** names the relationships that allowed it, and its purpose
+  (TR-AZ-04). Who may no longer recall about the subject may no longer read the explanation either,
+  unless they may read the audit log.
+- **The purpose is the caller's word.** It is recorded, not verified.
+
 ## Context providers and imports
 
 A [context provider](providers.md) pulls data from an outside system (HubSpot, Zendesk,
@@ -866,7 +898,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-133 checks pass on the current release on Postgres; on the Lite profile 127 apply and pass, and 6
+135 checks pass on the current release on Postgres; on the Lite profile 129 apply and pass, and 6
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -906,6 +938,8 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `promotion` | 100 promotions each link to their sources and have an audit entry; promotion into working memory, across subjects or of unseen records is refused; the target type's gate still applies |
 | `agent_grants` | an agent reads another agent's memory only with a grant covering the subject and kind, read-only, until revoked or expired |
 | `relationships` | recording, listing and ending [relationships](api.md#relationships) between principals and subjects needs `relationship:manage`, stays within the tenant and is audited; 100 recorded and 20 ended ones leave every memory record as it was |
+| `relationship_access` | with `authorizer = "rebac"`, a subject is read and written only through a relationship that gives it, directly or through groups, for its purpose; an agent gets no further than the user it acts for; an unknown change is a `503` (20 cases) |
+| `relationship_revocation` | 200 relationships ended in one process stop counting in another within 5 s at p99; among 50,000 relationships an uncached decision takes 5 ms or less at p95 |
 | `ranking_weights` | on a controlled set, changing the relevance, recency, confidence or validity weight in the policy changes the order as specified (HYB-05) |
 | `packing_dedup` | over a corpus seeded with duplicates, no two returned memories reach the configured cosine or text-overlap threshold, and the freed places are filled (ECON-03) |
 | `token_budget` | 500 recalls with budgets from 200 to 8,000 tokens: none over its budget, in the hits or in the plain, markdown or xml block (PERF-06) |
@@ -1012,10 +1046,10 @@ Run it in CI and keep the reports: they are audit evidence for every release.
 These are tracked against the requirements (the IDs in brackets) and stated here so
 reviewers don't have to find them:
 
-- **Access is by role and attributes, not relationships.** A principal may use the subjects its
-  patterns match. Relationship-based access (who is this clinician's patient, ACC-01..ACC-06,
-  D-01..D-07) arrives in G27, behind the same `Authorizer` seam. The [relationships](api.md#relationships)
-  themselves can be recorded already; no request is decided by them yet.
+- **Access by relationship is off by default, and its rules are few.** With `[access] authorizer =
+  "rebac"` a relationship says who may use a subject ([access by relationship](#access-by-relationship)).
+  The access policies an institution decides on (D-01..D-07) arrive with G28, and following a
+  [link](schema.md#link) to another subject (ACC-06) later in G27.
 - **Context providers are tested against mock accounts only.** The connectors for HubSpot,
   Zendesk, Salesforce and Shopify were written from the vendors' public API documentation and
   have not been run against real accounts. The controls around them (principal, gate, erasure,

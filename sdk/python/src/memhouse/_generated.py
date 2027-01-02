@@ -1701,7 +1701,7 @@ class RecallExplanation(_RecallExplanationRequired, total=False):
 class _RecallRecordRequired(TypedDict):
     at: str
 
-    # The authorizer that decided (`scope`; `rebac` from G27).
+    # The authorizer that decided (`scope` or `rebac`).
     authorizer: str
     denied_labels: List[str]
     k: int
@@ -1738,6 +1738,12 @@ class RecallRecord(_RecallRecordRequired, total=False):
     # The event-time range the request asked for (`occurred_from`, `occurred_to`).
     occurred_from: Optional[str]
     occurred_to: Optional[str]
+
+    # What the caller said it needed the memory for.
+    purpose: Optional[str]
+
+    # The chain of relationships that allowed the recall, from the principal to the subject.
+    relationships: List[str]
 
     # Reranking was asked for and left out (`deadline` or `failed`): the returned records are
     # in fused order.
@@ -2769,7 +2775,7 @@ class GeneratedClient:
         path: str,
         query: Optional[Dict[str, Any]] = None,
         body: Any = None,
-        headers: Optional[Dict[str, Optional[str]]] = None,
+        headers: Optional[Dict[str, Union[str, int, None]]] = None,
         text: bool = False,
     ) -> Any:
         raise NotImplementedError
@@ -2783,7 +2789,7 @@ class GeneratedClient:
         """
         return self._call("GET", "/health")
 
-    def metrics(self, *, user: Optional[str] = None) -> str:
+    def metrics(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> str:
         """Prometheus metrics.
 
         Text exposition format 0.0.4; needs `ops:read` (Prometheus: `authorization: {credentials: <key>}`). Request counts and latency by route, operation counts and latency, recall latency per stage and statements per recall, writes by state, refused calls, enrichment queue, lag, tokens and spend. Labels hold no subjects, users or content.
@@ -2791,10 +2797,12 @@ class GeneratedClient:
         `GET /metrics`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/metrics", headers={"x-memhouse-user": user}, text=True)
+        return self._call("GET", "/metrics", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships}, text=True)
 
-    def advisor(self, *, user: Optional[str] = None) -> AdvisorReport:
+    def advisor(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> AdvisorReport:
         """The profile advisor.
 
         Preview. How much the deployment holds against what its profile is measured at (PROF-11): records, the largest subject, the size on disk, writes in the last hour. On Lite, a value at or above `[advisor] warn_at` of its limit gives `near_limit`, with the recommendation to move to Standard and the `memhouse migrate` command. On Standard the values are reported and not judged. Needs `ops:read`.
@@ -2802,10 +2810,12 @@ class GeneratedClient:
         `GET /v1/advisor`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/advisor", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/advisor", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def audit(self, *, limit: Optional[int] = None, user: Optional[str] = None) -> List[AuditEvent]:
+    def audit(self, *, limit: Optional[int] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[AuditEvent]:
         """Newest audit events.
 
         Preview: becomes an admin route with G06.
@@ -2814,10 +2824,12 @@ class GeneratedClient:
 
         - `limit`: 1 to 1000 (default 100).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/audit", query={"limit": limit}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/audit", query={"limit": limit}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def files_changed(self, body: FilesChangedRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> FilesChangedResult:
+    def files_changed(self, body: FilesChangedRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> FilesChangedResult:
         """Report files that changed, were deleted or renamed.
 
         Marks staleness in batch (TPL-04), what a post-commit hook calls: for files the agent never opened too. A changed file carries its new content hash, a deleted one `deleted`, a renamed one `renamed_from` and its hash. A memory with a stale reference is left out of default recall until it is revalidated, revised or forgotten. The answer lists the changes to memories a recall could give the caller now (committed, valid, unexpired); `flagged` and `cleared` count the memories whose staleness this request changed (`was_stale` against `stale`), not the references. References and their audit events are written in one transaction. Needs `memory:write`. Audited as `memory.stale`, `memory.fresh` and `memory.code_moved`.
@@ -2825,11 +2837,13 @@ class GeneratedClient:
         `POST /v1/code/changed`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/code/changed", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/code/changed", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def revalidate(self, body: RevalidateRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> RevalidateResult:
+    def revalidate(self, body: RevalidateRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> RevalidateResult:
         """Confirm that a stale memory still holds.
 
         Revalidation (TPL-04): code references of the memory take a hash the caller vouches for and are no longer stale. With `code_refs`, only the references named take the given hashes (a partial revalidation: `stale` in the answer stays true while another reference is stale, and the memory returns to default recall only when none is); without, every stale reference takes the hash its file was last seen with, which is the checked content only if nothing changed the file since (a reference to a deleted file has none: `400`; revise or forget the memory). A given hash confirms that content only: where the file was since seen with another hash, or reported deleted, the reference takes the given one and stays stale (with the hash seen, if any) until the file is reported with that content; for a reference that is not stale, a given hash other than the stored one is a `409` (the file was last known with the stored content: report the file first). Needs `memory:write` and sight of the memory. Audited as `memory.revalidate`.
@@ -2837,11 +2851,13 @@ class GeneratedClient:
         `POST /v1/code/revalidate`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/code/revalidate", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/code/revalidate", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def file_touched(self, body: FileTouchedRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> FileTouchedResult:
+    def file_touched(self, body: FileTouchedRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> FileTouchedResult:
         """Memories linked to files an agent opened or edited.
 
         File-touched recall (TPL-05), what a coding harness's hook calls. Each file comes with its current content hash (the git blob hash by convention). First the staleness of the memories linked to the files is updated (TPL-04): a reference whose stored hash differs becomes stale, one whose file has its stored content again stops being stale, a rename moves it. Then every linked memory the caller may recall is returned, under the same access decision as `recall`: `memories` (not stale) and `needs_revalidation` (stale: left out of default recall until revalidated, revised or forgotten). With `query`, procedures that match the task are added in `related`. Needs `memory:read`; the staleness is recorded only for a caller that also has `memory:write` (for others the comparison is made for the answer alone). Several states of one file are applied in order. Changes are audited as `memory.stale`, `memory.fresh` and `memory.code_moved`; another hash seen on a reference that is stale already is no change of state, and is audited as `memory.code_seen`.
@@ -2849,11 +2865,13 @@ class GeneratedClient:
         `POST /v1/code/touched`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/code/touched", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/code/touched", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def enrich_status(self, *, user: Optional[str] = None) -> EnrichStatus:
+    def enrich_status(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> EnrichStatus:
         """Background enrichment queue.
 
         Preview.
@@ -2861,10 +2879,12 @@ class GeneratedClient:
         `GET /v1/enrich/status`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/enrich/status", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/enrich/status", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def eval_runs(self, *, suite: Optional[str] = None, limit: Optional[int] = None, user: Optional[str] = None) -> List[EvalRunInfo]:
+    def eval_runs(self, *, suite: Optional[str] = None, limit: Optional[int] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[EvalRunInfo]:
         """Stored evaluation replays.
 
         Preview. Newest first, each with the policy version it ran under and its quality metrics: storage and retrieval precision, recall and F1, the stale-fact rate and the contamination rate (QUAL-11). Needs `ops:read`.
@@ -2874,10 +2894,12 @@ class GeneratedClient:
         - `suite`: Only this suite.
         - `limit`: 1 to 1000 (default 50).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/eval/runs", query={"suite": suite, "limit": limit}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/eval/runs", query={"suite": suite, "limit": limit}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def eval_suites(self, *, user: Optional[str] = None) -> List[EvalSuiteInfo]:
+    def eval_suites(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[EvalSuiteInfo]:
         """The tenant's evaluation suites.
 
         Preview. Name, size and hash of each stored suite, without its conversations (QUAL-11). Suites are added and replayed with `memhouse eval`. Needs `ops:read`.
@@ -2885,10 +2907,12 @@ class GeneratedClient:
         `GET /v1/eval/suites`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/eval/suites", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/eval/suites", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def eval_trend(self, *, suite: Optional[str] = None, user: Optional[str] = None) -> EvalTrend:
+    def eval_trend(self, *, suite: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> EvalTrend:
         """Quality metrics by policy version.
 
         Preview. For each suite, one point per policy version it was replayed under, oldest version first: the metrics of the latest replay under that version (QUAL-11). Read from the latest 1000 replays. Needs `ops:read`.
@@ -2897,10 +2921,12 @@ class GeneratedClient:
 
         - `suite`: Only this suite.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/eval/trend", query={"suite": suite}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/eval/trend", query={"suite": suite}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def forget(self, body: ForgetRequest, *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> ForgetResult:
+    def forget(self, body: ForgetRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> ForgetResult:
         """Delete memories by record, subject, user, agent, source or tenant.
 
         Permanent deletion with every derived representation (vectors, extracted facts, cached extractions) and a deletion-ledger row; one audit event per call.
@@ -2908,12 +2934,14 @@ class GeneratedClient:
         `POST /v1/forget`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/forget", body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/forget", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def list_grants(self, *, user: Optional[str] = None) -> List[Grant]:
+    def list_grants(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[Grant]:
         """Grants between agents.
 
         Every grant of the tenant, newest first, revoked and expired ones included (INT-06). Needs `grant:manage`.
@@ -2921,10 +2949,12 @@ class GeneratedClient:
         `GET /v1/grants`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/grants", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/grants", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def create_grant(self, body: GrantRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> Grant:
+    def create_grant(self, body: GrantRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> Grant:
         """Share one agent's memory with another.
 
         Records scoped to an agent (`scope.agent`; working memory always is) are read by that agent only. A grant lets `grantee` read `grantor`'s agent-scoped records in the subjects and kinds it names, until it expires or is revoked; it gives no right to revise, forget or promote them. Applies within 2 seconds on every node. Audited as `grant.create`. Needs `grant:manage`.
@@ -2932,11 +2962,13 @@ class GeneratedClient:
         `POST /v1/grants`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/grants", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/grants", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def revoke_grant(self, id: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> GrantRevoked:
+    def revoke_grant(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> GrantRevoked:
         """Revoke a grant.
 
         The grantee stops reading the grantor's agent-scoped records within 2 seconds. Audited as `grant.revoke`. Needs `grant:manage`.
@@ -2945,11 +2977,13 @@ class GeneratedClient:
 
         - `id`: The grant's id.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("DELETE", "/v1/grants/" + _segment(id), headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("DELETE", "/v1/grants/" + _segment(id), headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def ingest(self, body: IngestRequest, *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> IngestResult:
+    def ingest(self, body: IngestRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> IngestResult:
         """Store a conversation as episodic memory.
 
         One record per user/assistant round; queues background enrichment when it is on. Answers once the rounds are queued (`queued: true`), unless `wait` is set (1.4).
@@ -2957,12 +2991,14 @@ class GeneratedClient:
         `POST /v1/ingest`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/ingest", body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/ingest", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def list_keys(self, *, principal: Optional[str] = None, user: Optional[str] = None) -> List[KeyInfo]:
+    def list_keys(self, *, principal: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[KeyInfo]:
         """API keys of the tenant's principals.
 
         Ids, permissions and state; never a secret or its hash. Needs `principal:manage`.
@@ -2971,10 +3007,12 @@ class GeneratedClient:
 
         - `principal`: Only this principal's keys.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/keys", query={"principal": principal}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/keys", query={"principal": principal}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def create_key(self, body: KeyRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> KeyCreated:
+    def create_key(self, body: KeyRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> KeyCreated:
         """Create an API key.
 
         A key for a principal of the tenant. The answer is the only time the key is shown. It carries at most the permissions of the credential that creates it, within what the principal's kind allows. Audited as `key.create`. Needs `principal:manage`.
@@ -2982,11 +3020,13 @@ class GeneratedClient:
         `POST /v1/keys`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/keys", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/keys", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def revoke_key(self, id: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> KeyRevoked:
+    def revoke_key(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> KeyRevoked:
         """Revoke an API key.
 
         The key, the tokens it issued and the console sessions it opened stop working (a credential verified in the last 5 seconds may still pass; a session ends with its next request). Audited as `key.revoke`. Needs `principal:manage`.
@@ -2995,11 +3035,13 @@ class GeneratedClient:
 
         - `id`: A key's public id.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/keys/" + _segment(id) + "/revoke", headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/keys/" + _segment(id) + "/revoke", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def rotate_key(self, id: str, body: Optional[KeyRotateRequest] = None, *, user: Optional[str] = None, actor: Optional[str] = None) -> KeyCreated:
+    def rotate_key(self, id: str, body: Optional[KeyRotateRequest] = None, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> KeyCreated:
         """Replace an API key.
 
         A new key with the same permissions for the same principal; the old one works until the grace period ends. The caller must carry every permission of the key, since it receives the new one. The body is optional. Audited as `key.create` and `key.rotate`. Needs `principal:manage`.
@@ -3008,11 +3050,13 @@ class GeneratedClient:
 
         - `id`: A key's public id.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/keys/" + _segment(id) + "/rotate", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/keys/" + _segment(id) + "/rotate", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def relabel(self, body: RelabelRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> Memory:
+    def relabel(self, body: RelabelRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> Memory:
         """Set a memory's sensitivity labels.
 
         Replaces the labels of the current record: no new version, no re-embedding (ACC-04). Needs `memory:label`; labels denied to the caller can't be set.
@@ -3020,11 +3064,13 @@ class GeneratedClient:
         `POST /v1/labels`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/labels", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/labels", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def list_memories_legacy(self, *, subject: Optional[str] = None, kind: Optional[str] = None, limit: Optional[int] = None, offset: Optional[int] = None, all: Optional[bool] = None, user: Optional[str] = None) -> List[Memory]:
+    def list_memories_legacy(self, *, subject: Optional[str] = None, kind: Optional[str] = None, limit: Optional[int] = None, offset: Optional[int] = None, all: Optional[bool] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[Memory]:
         """Deprecated: use GET /v1/subjects/{subject}/memories.
 
         Offset paging over every subject; returns a bare array.
@@ -3035,10 +3081,12 @@ class GeneratedClient:
         - `kind`: One kind.
         - `all`: Also inactive records.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/memories", query={"subject": subject, "kind": kind, "limit": limit, "offset": offset, "all": all}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/memories", query={"subject": subject, "kind": kind, "limit": limit, "offset": offset, "all": all}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def remember_legacy(self, body: RememberRequest, *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
+    def remember_legacy(self, body: RememberRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
         """Deprecated: use POST /v1/remember.
 
         Same body and response as `remember`.
@@ -3047,12 +3095,14 @@ class GeneratedClient:
         Deprecated: use /v1/remember; sunset: 2027-11-02.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/memories", body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/memories", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def get_memory(self, id: str, *, user: Optional[str] = None) -> Memory:
+    def get_memory(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> Memory:
         """Read one memory and its state.
 
         Any state, including superseded and quarantined.
@@ -3061,10 +3111,12 @@ class GeneratedClient:
 
         - `id`: A memory id.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/memories/" + _segment(id), headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/memories/" + _segment(id), headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def revise_legacy(self, id: str, body: Dict[str, Any], *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
+    def revise_legacy(self, id: str, body: Dict[str, Any], *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
         """Deprecated: use POST /v1/revise.
 
         Body `{content}`.
@@ -3074,12 +3126,14 @@ class GeneratedClient:
 
         - `id`: A memory id.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("PATCH", "/v1/memories/" + _segment(id), body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("PATCH", "/v1/memories/" + _segment(id), body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def forget_legacy(self, id: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> LegacyDeleted:
+    def forget_legacy(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> LegacyDeleted:
         """Deprecated: use POST /v1/forget with `id`.
 
         Returns `{deleted: <id>}`.
@@ -3089,9 +3143,11 @@ class GeneratedClient:
 
         - `id`: A memory id.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("DELETE", "/v1/memories/" + _segment(id), headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("DELETE", "/v1/memories/" + _segment(id), headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
     def openapi(self) -> Dict[str, Any]:
         """This document.
@@ -3102,7 +3158,7 @@ class GeneratedClient:
         """
         return self._call("GET", "/v1/openapi.json")
 
-    def policies(self, *, user: Optional[str] = None) -> PolicyStatus:
+    def policies(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> PolicyStatus:
         """The tenant's policy: running, versions and history.
 
         The compiled policy that runs now, every spec version with its status, proposer and approver, and the activations, newest first (POL-08). Needs `policy:read`.
@@ -3110,10 +3166,12 @@ class GeneratedClient:
         `GET /v1/policies`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/policies", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/policies", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def propose_policy(self, body: PolicySpecRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> PolicySpecRecord:
+    def propose_policy(self, body: PolicySpecRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> PolicySpecRecord:
         """Propose a policy spec.
 
         Stores the spec as the tenant's next version, `proposed`; it runs only once approved (POL-03). A spec that would loosen governance, or is otherwise invalid, is refused with every problem listed and the refusal is audited (POL-04). Needs `policy:propose`.
@@ -3121,11 +3179,13 @@ class GeneratedClient:
         `POST /v1/policies`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/policies", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/policies", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def diff_policies(self, body: PolicyDiffRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> PolicyDiff:
+    def diff_policies(self, body: PolicyDiffRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> PolicyDiff:
         """Compare two policies.
 
         The settings that differ between two compiled policies: the running one, the default, a stored version or an unstored spec. Needs `policy:read`.
@@ -3133,11 +3193,13 @@ class GeneratedClient:
         `POST /v1/policies/diff`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/policies/diff", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/policies/diff", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def rollback_policy(self, body: RollbackRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> CompiledPolicy:
+    def rollback_policy(self, body: RollbackRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> CompiledPolicy:
         """Activate an earlier policy.
 
         Activates an approved version, the default policy, or (with no `to`) the policy active before the current one, if it compiles under the governance in force now. An unapproved version is refused and the refusal audited (POL-03). Needs `policy:approve`.
@@ -3145,11 +3207,13 @@ class GeneratedClient:
         `POST /v1/policies/rollback`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/policies/rollback", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/policies/rollback", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def validate_policy(self, body: PolicySpecRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> PolicyValidation:
+    def validate_policy(self, body: PolicySpecRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> PolicyValidation:
         """Compile a spec without storing it.
 
         Whether the spec compiles for the caller's tenant under its governance, and the compiled policy or the violations. Needs `policy:read`.
@@ -3157,11 +3221,13 @@ class GeneratedClient:
         `POST /v1/policies/validate`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/policies/validate", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/policies/validate", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def approve_policy(self, version: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> CompiledPolicy:
+    def approve_policy(self, version: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> CompiledPolicy:
         """Approve a proposed version and activate it.
 
         The caller is recorded as the named approver. The spec is compiled again under the governance in force now; engines run it within seconds, without a restart. Needs `policy:approve`.
@@ -3170,11 +3236,13 @@ class GeneratedClient:
 
         - `version`: The spec version, e.g. `3`.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/policies/" + _segment(version) + "/approve", headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/policies/" + _segment(version) + "/approve", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def list_principals(self, *, user: Optional[str] = None) -> List[PrincipalInfo]:
+    def list_principals(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[PrincipalInfo]:
         """The tenant's principals.
 
         Agents, users and admins of the caller's tenant. Needs `principal:manage`.
@@ -3182,10 +3250,12 @@ class GeneratedClient:
         `GET /v1/principals`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/principals", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/principals", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def put_principal(self, id: str, body: PrincipalRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> PrincipalInfo:
+    def put_principal(self, id: str, body: PrincipalRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> PrincipalInfo:
         """Create or change a principal.
 
         Creates the principal, or replaces the attributes of an existing one. The kind is the prefix of the id (`agent:`, `user:`, `admin:`). A caller gives no more than it has: subjects within its own, at least its own denied labels, kinds within its own. Audited as `principal.put`. Needs `principal:manage`.
@@ -3194,11 +3264,13 @@ class GeneratedClient:
 
         - `id`: A principal id, e.g. `agent:support-bot` (URL-encoded).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("PUT", "/v1/principals/" + _segment(id), body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("PUT", "/v1/principals/" + _segment(id), body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def disable_principal(self, id: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> PrincipalInfo:
+    def disable_principal(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> PrincipalInfo:
         """Disable a principal.
 
         Its keys, tokens and console sessions are refused from now on (a credential verified in the last 5 seconds may still pass). A principal does not disable itself. Audited as `principal.disable`. Needs `principal:manage`.
@@ -3207,11 +3279,13 @@ class GeneratedClient:
 
         - `id`: A principal id, e.g. `agent:support-bot` (URL-encoded).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/principals/" + _segment(id) + "/disable", headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/principals/" + _segment(id) + "/disable", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def enable_principal(self, id: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> PrincipalInfo:
+    def enable_principal(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> PrincipalInfo:
         """Enable a disabled principal.
 
         Audited as `principal.enable`. Needs `principal:manage`.
@@ -3220,11 +3294,13 @@ class GeneratedClient:
 
         - `id`: A principal id, e.g. `agent:support-bot` (URL-encoded).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/principals/" + _segment(id) + "/enable", headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/principals/" + _segment(id) + "/enable", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def promote(self, body: PromoteRequest, *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
+    def promote(self, body: PromoteRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
         """Promote memories to another type.
 
         Writes a new record of `kind` in the sources' subject, through that type's own gate, and answers like `remember`. The new record names its sources in `metadata.promoted_from` and keeps their labels; the sources stay as they are. Audited as `memory.promote` (MEM-05). Working memory may become any durable type; nothing is promoted into working memory. Deleting a source also deletes what was promoted from it. Needs `memory:write` and sight of every source.
@@ -3232,12 +3308,14 @@ class GeneratedClient:
         `POST /v1/promote`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/promote", body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/promote", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def providers(self, *, user: Optional[str] = None) -> List[ProviderInfo]:
+    def providers(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[ProviderInfo]:
         """List context providers.
 
         Preview. The tenant's context providers (connectors to outside systems, added with `memhouse provider add`): each with its configuration, its cursor, the state and counters of its last sync, when it is due next, and the number of rows of its external-id map by status (of the whole map: counts, as `GET /v1/stats` gives them, are not narrowed to the caller's subjects). For a caller whose principal may not use every subject the provider writes, `state.cursor` is left out and `state.error` says only that there is an error: both can hold the id of an object. A configuration names the environment variable that holds the provider's credential, never the credential. Needs `ops:read`.
@@ -3245,10 +3323,12 @@ class GeneratedClient:
         `GET /v1/providers`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/providers", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/providers", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def provider_ids(self, name: str, *, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None) -> ExternalIdPage:
+    def provider_ids(self, name: str, *, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> ExternalIdPage:
         """A provider's external-id map.
 
         Preview. One page of the map between the objects of the outside system and the records that hold their facts: object type, external id, facet, subject, record id, status (`active`, `pending`, `deleted`, `held`, `erased`) and times. Identifiers only, never content. Only the rows of subjects the caller's principal may use are returned: a principal limited to `customer:*` gets no row of `hubspot:contact:501`, and a page of such a caller can take longer, since the rows between are read and passed over. Needs `ops:read`.
@@ -3259,10 +3339,12 @@ class GeneratedClient:
         - `limit`: Rows per page, 1 to 500 (default 100).
         - `cursor`: `next_cursor` of the previous page.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/providers/" + _segment(name) + "/ids", query={"limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/providers/" + _segment(name) + "/ids", query={"limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def recall(self, body: RecallRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> RecallResult:
+    def recall(self, body: RecallRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> RecallResult:
         """Retrieve memories for a context.
 
         Ranked memories of one subject with ids and provenance, filtered by scope, kind, tags and as-of time, cut to a token budget; with `render` also as a text block for a prompt. Under a policy that holds commitments until they are fulfilled (1.16), the subject's open commitments and those that expired as overdue in the last 30 days are listed first, soonest due first, each marked by `commitment` on the hit (`open`, `expired`; a confirmed one found by the search says `fulfilled`): an open or expired commitment is not a fact. Where the policy names an org partition (`recall.org_subjects`), the organisation's knowledge is searched too for a caller who may recall those subjects, and its hits take the last places, marked `org`.
@@ -3270,11 +3352,13 @@ class GeneratedClient:
         `POST /v1/recall`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/recall", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/recall", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def explain_recall(self, id: str, *, user: Optional[str] = None) -> RecallExplanation:
+    def explain_recall(self, id: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> RecallExplanation:
         """Why a recall returned what it did.
 
         The returned records with their ranking signals, and the records that matched but were left out, each with its reason: status, access, label, validity, filter, budget or rank (GOV-04). For the principal that recalled, or any principal with `audit:read`; others get 404. Records excluded for status, access or labels are listed by id only to `audit:read`, otherwise counted in `hidden`. The id is `recall_id` of the recall's response.
@@ -3283,10 +3367,12 @@ class GeneratedClient:
 
         - `id`: A recall id (`recall_id`).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/recalls/" + _segment(id) + "/explanation", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/recalls/" + _segment(id) + "/explanation", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def list_relationships(self, *, id: Optional[str] = None, source: Optional[str] = None, relation: Optional[str] = None, object: Optional[str] = None, consent: Optional[str] = None, include_ended: Optional[bool] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None) -> RelationshipPage:
+    def list_relationships(self, *, id: Optional[str] = None, source: Optional[str] = None, relation: Optional[str] = None, object: Optional[str] = None, consent: Optional[str] = None, include_ended: Optional[bool] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> RelationshipPage:
         """Relationships between principals and subjects.
 
         The tenant's relationships that match every filter given, newest first (ACC-01). Keyset-paged: pass `next_cursor` back as `cursor`. Needs `relationship:manage`.
@@ -3302,22 +3388,26 @@ class GeneratedClient:
         - `limit`: 1 to 1000 (default 50).
         - `cursor`: `next_cursor` of the previous page.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/relationships", query={"id": id, "source": source, "relation": relation, "object": object, "consent": consent, "include_ended": include_ended, "limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/relationships", query={"id": id, "source": source, "relation": relation, "object": object, "consent": consent, "include_ended": include_ended, "limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def create_relationship(self, body: RelationshipRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> Relationship:
+    def create_relationship(self, body: RelationshipRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> Relationship:
         """Record a relationship.
 
-        `member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02), and no request is decided by relationships yet. Audited as `relationship.create`. Needs `relationship:manage`.
+        `member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02). Requests are decided by relationships where `access.authorizer` is `rebac`; elsewhere they are only kept. Audited as `relationship.create`. Needs `relationship:manage`.
 
         `POST /v1/relationships`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/relationships", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/relationships", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def end_relationships(self, body: RelationshipFilter, *, user: Optional[str] = None, actor: Optional[str] = None) -> RelationshipsEnded:
+    def end_relationships(self, body: RelationshipFilter, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> RelationshipsEnded:
         """End relationships.
 
         Ends, now, every relationship that matches every field given: one by its `id`, those of a `source` or to an `object`, or those that rest on a `consent` that was withdrawn. At least one of these four is needed. They stay listed with `include_ended`. Ending what has ended does nothing. Audited as `relationship.end`. Needs `relationship:manage`.
@@ -3325,11 +3415,13 @@ class GeneratedClient:
         `POST /v1/relationships/end`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/relationships/end", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/relationships/end", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def remember(self, body: RememberRequest, *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
+    def remember(self, body: RememberRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
         """Propose a memory.
 
         Redacts the write, queues it durably and answers at once with the record's id as `candidate` (1.4); the rest of the pipeline (injection screen, statement gate, routing, embedding, deduplication) then runs in the background and the record becomes `committed`, `quarantined` or `rejected`, or stays `candidate` (a plan or a guess). Read the state with `GET /v1/memories/{id}`, or send `wait: true` to answer with the gate's decision. Where the tenant's policy holds commitments until they are fulfilled (1.16, `types.commitment.hold_until_fulfilled`), a `commitment` stays `candidate` whoever writes it, with a due date in `metadata.commitment.due_at` (from the write's `metadata.commitment.due_at` or `valid_to`, else the policy's default) and, when the write names it, the outside object that settles it in `metadata.commitment.ref` (`{provider, object, id}` or `provider:object:id`); every other key of `metadata.commitment` is the server's and is dropped from a write, and such a commitment is not written with `supersedes`. A `503` means nothing was queued: retry with the same idempotency key.
@@ -3337,12 +3429,14 @@ class GeneratedClient:
         `POST /v1/remember`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/remember", body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/remember", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def review(self, body: ReviewRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> ReviewResult:
+    def review(self, body: ReviewRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> ReviewResult:
         """Commit or reject a candidate.
 
         For proposals that wait for review: every agent proposal where `access.admission = "review"`, and always procedural memory proposed by an agent and taxonomic memory proposed by anyone but an administrator. Needs `memory:review`; taxonomic memory also needs an admin principal. A revision whose predecessor is no longer current is rejected instead of committed. A commitment that is held until its connector confirms it (1.16) is not committed by a review: `commit` on one that waits for a reviewer accepts it as an open promise (the answer's `status` stays `candidate`, or is `committed` when the connector had confirmed it while it waited, also when it is approved with another wording), `commit` on an open one is `409` unless the policy allows `manual_fulfilment`, and `reject` works as for any candidate.
@@ -3350,11 +3444,13 @@ class GeneratedClient:
         `POST /v1/review`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/review", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/review", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def review_queue(self, *, status: Optional[str] = None, subject: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None) -> MemoryPage:
+    def review_queue(self, *, status: Optional[str] = None, subject: Optional[str] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> MemoryPage:
         """Records waiting for a reviewer.
 
         Candidates and quarantined records of the subjects the caller may use, newest first (GOV-11). Settle one with `POST /v1/review`: commit or reject a candidate; reject a quarantined record, or approve another wording of it (`content`). Needs `memory:review`.
@@ -3366,10 +3462,12 @@ class GeneratedClient:
         - `limit`: 1 to 200 (default 50).
         - `cursor`: `next_cursor` of the previous page.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/review/queue", query={"status": status, "subject": subject, "limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/review/queue", query={"status": status, "subject": subject, "limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def revise(self, body: ReviseRequest, *, user: Optional[str] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
+    def revise(self, body: ReviseRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, idempotency_key: Optional[str] = None, actor: Optional[str] = None) -> RememberResult:
         """Supersede a memory with a new version.
 
         The current version becomes `superseded` and stays for audit and as-of recall; the new version records `supersedes`. Revising a version that is not `committed` is a conflict. Answers once the new version is queued, as `candidate`, unless `wait` is set (1.4).
@@ -3377,12 +3475,14 @@ class GeneratedClient:
         `POST /v1/revise`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `idempotency_key`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/revise", body=body, headers={"x-memhouse-user": user, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/revise", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "Idempotency-Key": idempotency_key, "x-memhouse-actor": actor})
 
-    def session(self, *, user: Optional[str] = None) -> SessionInfo:
+    def session(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> SessionInfo:
         """The console session of this request.
 
         For a request made with the session cookie: who it acts as, when it ends, and its CSRF token. A request made with the cookie that changes anything must send that token as `x-memhouse-csrf`, and every request made with the cookie must come from the server's own origin; otherwise it is refused with 403 and audited (`access.denied`, rule `csrf`). Answers 404 to a request made with a key or token.
@@ -3390,10 +3490,12 @@ class GeneratedClient:
         `GET /v1/session`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/session", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/session", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def open_session(self, *, user: Optional[str] = None, actor: Optional[str] = None) -> SessionInfo:
+    def open_session(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> SessionInfo:
         """Log in to the console.
 
         Opens a console session for the key presented with this request (`Authorization: Bearer <key>`; an agent token opens none). The answer sets the session cookie: `HttpOnly`, `SameSite=Strict`, and `Secure` under the name `__Host-memhouse_session` unless the request came for a loopback host (`[server] session_cookie_secure`). The session has the key's permissions, lasts `[server] session_ttl_secs` at most and ends when unused for `session_idle_secs`, on logout, and when the key is revoked or its principal disabled. The session secret is not in the body. Audited as `session.login`.
@@ -3401,11 +3503,13 @@ class GeneratedClient:
         `POST /v1/session`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/session", headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/session", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def close_session(self, csrf: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> SessionClosed:
+    def close_session(self, csrf: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> SessionClosed:
         """Log out.
 
         Ends the session on the server and clears the cookie. Audited as `session.logout`.
@@ -3413,12 +3517,14 @@ class GeneratedClient:
         `DELETE /v1/session`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         - `csrf`: The session's CSRF token (`csrf_token` of `GET /v1/session`). Every request made with the session cookie that is not a `GET` must carry it; a request made with a key or token does not.
         """
-        return self._call("DELETE", "/v1/session", headers={"x-memhouse-user": user, "x-memhouse-actor": actor, "x-memhouse-csrf": csrf})
+        return self._call("DELETE", "/v1/session", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor, "x-memhouse-csrf": csrf})
 
-    def stats(self, *, user: Optional[str] = None) -> Stats:
+    def stats(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> Stats:
         """Counts for the configured tenant.
 
         Preview.
@@ -3426,10 +3532,12 @@ class GeneratedClient:
         `GET /v1/stats`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/stats", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/stats", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def list_subjects(self, *, user: Optional[str] = None) -> List[SubjectCount]:
+    def list_subjects(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[SubjectCount]:
         """Subjects with committed memories (up to 500).
 
         Preview: paging and per-principal filtering arrive with G06 and G20.
@@ -3437,10 +3545,12 @@ class GeneratedClient:
         `GET /v1/subjects`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/subjects", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/subjects", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def erase_subject_legacy(self, subject: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> LegacyDeleted:
+    def erase_subject_legacy(self, subject: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> LegacyDeleted:
         """Deprecated: use POST /v1/forget with `subject`.
 
         Returns `{subject, deleted: <count>}`.
@@ -3450,11 +3560,13 @@ class GeneratedClient:
 
         - `subject`: A subject, e.g. `customer:acme` (URL-encoded).
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("DELETE", "/v1/subjects/" + _segment(subject), headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("DELETE", "/v1/subjects/" + _segment(subject), headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def list_memories(self, subject: str, *, kinds: Optional[str] = None, include_inactive: Optional[bool] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None) -> MemoryPage:
+    def list_memories(self, subject: str, *, kinds: Optional[str] = None, include_inactive: Optional[bool] = None, limit: Optional[int] = None, cursor: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> MemoryPage:
         """List a subject's memories, newest first.
 
         Keyset-paged: pass `next_cursor` back as `cursor`.
@@ -3467,10 +3579,12 @@ class GeneratedClient:
         - `limit`: 1 to 1000 (default 50).
         - `cursor`: `next_cursor` of the previous page.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/subjects/" + _segment(subject) + "/memories", query={"kinds": kinds, "include_inactive": include_inactive, "limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/subjects/" + _segment(subject) + "/memories", query={"kinds": kinds, "include_inactive": include_inactive, "limit": limit, "cursor": cursor}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def preferences(self, subject: str, *, key: Optional[str] = None, session: Optional[str] = None, user: Optional[str] = None) -> List[EffectivePreference]:
+    def preferences(self, subject: str, *, key: Optional[str] = None, session: Optional[str] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> List[EffectivePreference]:
         """The preferences that apply to the caller.
 
         Scope-ordered lookup (MEM-04). For each preference key (`structured.attrs.key` of a `preference` record) the one set at the narrowest scope the caller is in: session, then user, agent, team, org, tenant; `overrides` lists the broader ones it replaces. Preferences without a key are listed as they are. Needs `memory:read`.
@@ -3481,10 +3595,12 @@ class GeneratedClient:
         - `key`: Only this preference key.
         - `session`: Also the preferences set in this session.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/subjects/" + _segment(subject) + "/preferences", query={"key": key, "session": session}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/subjects/" + _segment(subject) + "/preferences", query={"key": key, "session": session}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def templates(self, *, user: Optional[str] = None) -> TemplateList:
+    def templates(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> TemplateList:
         """The tenant's template and the packages that can be installed.
 
         Preview. The template installed for the caller's tenant, its installs in every state (newest first, at most 50) and the packages the server can install: the built-in templates and those of its registry directory, each with its version, digest and whose signature it carries. Needs `policy:read`.
@@ -3492,10 +3608,12 @@ class GeneratedClient:
         `GET /v1/templates`. Stability: preview.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/templates", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/templates", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def install_template(self, name: str, body: Optional[TemplateInstallRequest] = None, *, user: Optional[str] = None, actor: Optional[str] = None) -> TemplateResult:
+    def install_template(self, name: str, body: Optional[TemplateInstallRequest] = None, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> TemplateResult:
         """Install a template package for the tenant.
 
         Preview. Installs a built-in template or a package of the server's registry (the highest version, or `version`): its signature is verified, its policy is compiled under the tenant's governance, proposed and approved as the tenant's next policy version (the regression gate runs), its suites are registered, and the install is recorded and audited. A package that is unsigned or signed by a key the server does not trust is refused with `403` unless `allow_unsigned` is set, which the audit event records; one whose signature does not verify is always refused. A tenant has one template at a time: another one is refused with `409` unless `replace` is set. Needs `policy:propose` and `policy:approve`.
@@ -3504,11 +3622,13 @@ class GeneratedClient:
 
         - `name`: A template's name, e.g. `support`.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/templates/" + _segment(name) + "/install", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/templates/" + _segment(name) + "/install", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def rollback_template(self, name: str, *, user: Optional[str] = None, actor: Optional[str] = None) -> TemplateResult:
+    def rollback_template(self, name: str, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> TemplateResult:
         """Take back the tenant's template install.
 
         Preview. The install that the active one replaced is active again, with its suites, its guidance and the policy that ran before; an install that replaced nothing leaves the tenant without a template. The policy is changed only while the template's own policy is the active one. Needs `policy:approve`.
@@ -3517,11 +3637,13 @@ class GeneratedClient:
 
         - `name`: A template's name, e.g. `support`.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/templates/" + _segment(name) + "/rollback", headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/templates/" + _segment(name) + "/rollback", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def upgrade_template(self, name: str, body: Optional[TemplateInstallRequest] = None, *, user: Optional[str] = None, actor: Optional[str] = None) -> TemplateResult:
+    def upgrade_template(self, name: str, body: Optional[TemplateInstallRequest] = None, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> TemplateResult:
         """Upgrade the tenant's template to a higher version.
 
         Preview. As an install, for a strictly higher version of the template the tenant has (the highest available, or `version`); versions are compared as numbers. The version it had is superseded and comes back with a rollback. Needs `policy:propose` and `policy:approve`.
@@ -3530,11 +3652,13 @@ class GeneratedClient:
 
         - `name`: A template's name, e.g. `support`.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/templates/" + _segment(name) + "/upgrade", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/templates/" + _segment(name) + "/upgrade", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def issue_token(self, body: TokenRequest, *, user: Optional[str] = None, actor: Optional[str] = None) -> TokenResponse:
+    def issue_token(self, body: TokenRequest, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None, actor: Optional[str] = None) -> TokenResponse:
         """Issue a short-lived agent token.
 
         A signed token for an agent principal, with the verified user it acts for and narrower permissions; at most an hour (GOV-13). Revoking the issuing key revokes it. Needs `token:issue`.
@@ -3542,11 +3666,13 @@ class GeneratedClient:
         `POST /v1/tokens`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         - `actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
         """
-        return self._call("POST", "/v1/tokens", body=body, headers={"x-memhouse-user": user, "x-memhouse-actor": actor})
+        return self._call("POST", "/v1/tokens", body=body, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships, "x-memhouse-actor": actor})
 
-    def usage(self, *, from_: Optional[str] = None, to: Optional[str] = None, group_by: Optional[Literal["agent"]] = None, user: Optional[str] = None) -> UsageReport:
+    def usage(self, *, from_: Optional[str] = None, to: Optional[str] = None, group_by: Optional[Literal["agent"]] = None, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> UsageReport:
         """The tenant's usage meter and budget state.
 
         Preview (1.17). What the tenant used in a window, from the usage meter (ECON-01): memory operations by kind and outcome, model spend by purpose and tier with the calls that reported no cost shown apart, the tokens recall injected, what it stores, and two **estimates** (tokens and turns avoided) with the inputs they are computed from. `budget` is the tenant's model budget and storage quota now (ECON-06): the limits, what is spent and reserved, the stage (`normal`, `soft`, `lowered`, `capped`) and since when work is deferred, the tier lowered or the cap reached. `coverage` says what the report cannot: counts are per hour, and a process's counts of its last flush interval may be missing. Numbers and principal ids only, no content. Needs `ops:read`.
@@ -3557,10 +3683,12 @@ class GeneratedClient:
         - `to`: End of the window (RFC 3339). Default: now.
         - `group_by`: `agent`: the same counts per principal as well.
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/usage", query={"from": from_, "to": to, "group_by": group_by}, headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/usage", query={"from": from_, "to": to, "group_by": group_by}, headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})
 
-    def whoami(self, *, user: Optional[str] = None) -> WhoAmI:
+    def whoami(self, *, user: Optional[str] = None, purpose: Optional[str] = None, relationships: Optional[int] = None) -> WhoAmI:
         """The verified identity of this credential.
 
         Principal, tenant, acting user, permissions, subjects and denied labels; needs no permission.
@@ -3568,5 +3696,7 @@ class GeneratedClient:
         `GET /v1/whoami`. Stability: stable.
 
         - `user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+        - `purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+        - `relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
         """
-        return self._call("GET", "/v1/whoami", headers={"x-memhouse-user": user})
+        return self._call("GET", "/v1/whoami", headers={"x-memhouse-user": user, "x-memhouse-purpose": purpose, "x-memhouse-relationships": relationships})

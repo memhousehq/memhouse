@@ -1996,7 +1996,7 @@ export interface RecallRecord {
   as_of?: string | null;
   at: string;
   /**
-   * The authorizer that decided (`scope`; `rebac` from G27).
+   * The authorizer that decided (`scope` or `rebac`).
    */
   authorizer: string;
   /**
@@ -2023,8 +2023,16 @@ export interface RecallRecord {
    * The principal that recalled.
    */
   principal: string;
+  /**
+   * What the caller said it needed the memory for.
+   */
+  purpose?: string | null;
   query: string;
   recall_id: string;
+  /**
+   * The chain of relationships that allowed the recall, from the principal to the subject.
+   */
+  relationships?: string[];
   /**
    * Reranking was asked for and left out (`deadline` or `failed`): the returned records are
    * in fused order.
@@ -3266,7 +3274,7 @@ export interface WhoAmI {
 export interface CallOptions {
   query?: Record<string, string | number | boolean | null | undefined>;
   body?: unknown;
-  headers?: Record<string, string | null | undefined>;
+  headers?: Record<string, string | number | null | undefined>;
   /** The response is text, not JSON. */
   text?: boolean;
 }
@@ -3294,9 +3302,11 @@ export abstract class GeneratedClient {
    * `GET /metrics`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  metrics(options: { user?: string } = {}): Promise<string> {
-    return this.call("GET", "/metrics", { headers: { "x-memhouse-user": options.user }, text: true });
+  metrics(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<string> {
+    return this.call("GET", "/metrics", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships }, text: true });
   }
 
   /**
@@ -3307,9 +3317,11 @@ export abstract class GeneratedClient {
    * `GET /v1/advisor`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  advisor(options: { user?: string } = {}): Promise<AdvisorReport> {
-    return this.call("GET", "/v1/advisor", { headers: { "x-memhouse-user": options.user } });
+  advisor(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<AdvisorReport> {
+    return this.call("GET", "/v1/advisor", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3321,9 +3333,11 @@ export abstract class GeneratedClient {
    *
    * - `options.limit`: 1 to 1000 (default 100).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  audit(options: { limit?: number; user?: string } = {}): Promise<AuditEvent[]> {
-    return this.call("GET", "/v1/audit", { query: { limit: options.limit }, headers: { "x-memhouse-user": options.user } });
+  audit(options: { limit?: number; user?: string; purpose?: string; relationships?: number } = {}): Promise<AuditEvent[]> {
+    return this.call("GET", "/v1/audit", { query: { limit: options.limit }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3334,10 +3348,12 @@ export abstract class GeneratedClient {
    * `POST /v1/code/changed`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  filesChanged(body: FilesChangedRequest, options: { user?: string; actor?: string } = {}): Promise<FilesChangedResult> {
-    return this.call("POST", "/v1/code/changed", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  filesChanged(body: FilesChangedRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<FilesChangedResult> {
+    return this.call("POST", "/v1/code/changed", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3348,10 +3364,12 @@ export abstract class GeneratedClient {
    * `POST /v1/code/revalidate`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  revalidate(body: RevalidateRequest, options: { user?: string; actor?: string } = {}): Promise<RevalidateResult> {
-    return this.call("POST", "/v1/code/revalidate", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  revalidate(body: RevalidateRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<RevalidateResult> {
+    return this.call("POST", "/v1/code/revalidate", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3362,10 +3380,12 @@ export abstract class GeneratedClient {
    * `POST /v1/code/touched`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  fileTouched(body: FileTouchedRequest, options: { user?: string; actor?: string } = {}): Promise<FileTouchedResult> {
-    return this.call("POST", "/v1/code/touched", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  fileTouched(body: FileTouchedRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<FileTouchedResult> {
+    return this.call("POST", "/v1/code/touched", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3376,9 +3396,11 @@ export abstract class GeneratedClient {
    * `GET /v1/enrich/status`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  enrichStatus(options: { user?: string } = {}): Promise<EnrichStatus> {
-    return this.call("GET", "/v1/enrich/status", { headers: { "x-memhouse-user": options.user } });
+  enrichStatus(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<EnrichStatus> {
+    return this.call("GET", "/v1/enrich/status", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3391,9 +3413,11 @@ export abstract class GeneratedClient {
    * - `options.suite`: Only this suite.
    * - `options.limit`: 1 to 1000 (default 50).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  evalRuns(options: { suite?: string; limit?: number; user?: string } = {}): Promise<EvalRunInfo[]> {
-    return this.call("GET", "/v1/eval/runs", { query: { suite: options.suite, limit: options.limit }, headers: { "x-memhouse-user": options.user } });
+  evalRuns(options: { suite?: string; limit?: number; user?: string; purpose?: string; relationships?: number } = {}): Promise<EvalRunInfo[]> {
+    return this.call("GET", "/v1/eval/runs", { query: { suite: options.suite, limit: options.limit }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3404,9 +3428,11 @@ export abstract class GeneratedClient {
    * `GET /v1/eval/suites`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  evalSuites(options: { user?: string } = {}): Promise<EvalSuiteInfo[]> {
-    return this.call("GET", "/v1/eval/suites", { headers: { "x-memhouse-user": options.user } });
+  evalSuites(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<EvalSuiteInfo[]> {
+    return this.call("GET", "/v1/eval/suites", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3418,9 +3444,11 @@ export abstract class GeneratedClient {
    *
    * - `options.suite`: Only this suite.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  evalTrend(options: { suite?: string; user?: string } = {}): Promise<EvalTrend> {
-    return this.call("GET", "/v1/eval/trend", { query: { suite: options.suite }, headers: { "x-memhouse-user": options.user } });
+  evalTrend(options: { suite?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<EvalTrend> {
+    return this.call("GET", "/v1/eval/trend", { query: { suite: options.suite }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3431,11 +3459,13 @@ export abstract class GeneratedClient {
    * `POST /v1/forget`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  forget(body: ForgetRequest, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<ForgetResult> {
-    return this.call("POST", "/v1/forget", { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  forget(body: ForgetRequest, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<ForgetResult> {
+    return this.call("POST", "/v1/forget", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3446,9 +3476,11 @@ export abstract class GeneratedClient {
    * `GET /v1/grants`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  listGrants(options: { user?: string } = {}): Promise<Grant[]> {
-    return this.call("GET", "/v1/grants", { headers: { "x-memhouse-user": options.user } });
+  listGrants(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<Grant[]> {
+    return this.call("GET", "/v1/grants", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3459,10 +3491,12 @@ export abstract class GeneratedClient {
    * `POST /v1/grants`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  createGrant(body: GrantRequest, options: { user?: string; actor?: string } = {}): Promise<Grant> {
-    return this.call("POST", "/v1/grants", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  createGrant(body: GrantRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<Grant> {
+    return this.call("POST", "/v1/grants", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3474,10 +3508,12 @@ export abstract class GeneratedClient {
    *
    * - `id`: The grant's id.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  revokeGrant(id: string, options: { user?: string; actor?: string } = {}): Promise<GrantRevoked> {
-    return this.call("DELETE", `/v1/grants/${encodeURIComponent(String(id))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  revokeGrant(id: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<GrantRevoked> {
+    return this.call("DELETE", `/v1/grants/${encodeURIComponent(String(id))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3488,11 +3524,13 @@ export abstract class GeneratedClient {
    * `POST /v1/ingest`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  ingest(body: IngestRequest, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<IngestResult> {
-    return this.call("POST", "/v1/ingest", { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  ingest(body: IngestRequest, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<IngestResult> {
+    return this.call("POST", "/v1/ingest", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3504,9 +3542,11 @@ export abstract class GeneratedClient {
    *
    * - `options.principal`: Only this principal's keys.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  listKeys(options: { principal?: string; user?: string } = {}): Promise<KeyInfo[]> {
-    return this.call("GET", "/v1/keys", { query: { principal: options.principal }, headers: { "x-memhouse-user": options.user } });
+  listKeys(options: { principal?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<KeyInfo[]> {
+    return this.call("GET", "/v1/keys", { query: { principal: options.principal }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3517,10 +3557,12 @@ export abstract class GeneratedClient {
    * `POST /v1/keys`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  createKey(body: KeyRequest, options: { user?: string; actor?: string } = {}): Promise<KeyCreated> {
-    return this.call("POST", "/v1/keys", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  createKey(body: KeyRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<KeyCreated> {
+    return this.call("POST", "/v1/keys", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3532,10 +3574,12 @@ export abstract class GeneratedClient {
    *
    * - `id`: A key's public id.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  revokeKey(id: string, options: { user?: string; actor?: string } = {}): Promise<KeyRevoked> {
-    return this.call("POST", `/v1/keys/${encodeURIComponent(String(id))}/revoke`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  revokeKey(id: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<KeyRevoked> {
+    return this.call("POST", `/v1/keys/${encodeURIComponent(String(id))}/revoke`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3547,10 +3591,12 @@ export abstract class GeneratedClient {
    *
    * - `id`: A key's public id.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  rotateKey(id: string, body?: KeyRotateRequest, options: { user?: string; actor?: string } = {}): Promise<KeyCreated> {
-    return this.call("POST", `/v1/keys/${encodeURIComponent(String(id))}/rotate`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  rotateKey(id: string, body?: KeyRotateRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<KeyCreated> {
+    return this.call("POST", `/v1/keys/${encodeURIComponent(String(id))}/rotate`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3561,10 +3607,12 @@ export abstract class GeneratedClient {
    * `POST /v1/labels`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  relabel(body: RelabelRequest, options: { user?: string; actor?: string } = {}): Promise<Memory> {
-    return this.call("POST", "/v1/labels", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  relabel(body: RelabelRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<Memory> {
+    return this.call("POST", "/v1/labels", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3577,11 +3625,13 @@ export abstract class GeneratedClient {
    * - `options.kind`: One kind.
    * - `options.all`: Also inactive records.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    *
    * @deprecated use /v1/subjects/{subject}/memories; sunset: 2027-11-02
    */
-  listMemoriesLegacy(options: { subject?: string; kind?: string; limit?: number; offset?: number; all?: boolean; user?: string } = {}): Promise<Memory[]> {
-    return this.call("GET", "/v1/memories", { query: { subject: options.subject, kind: options.kind, limit: options.limit, offset: options.offset, all: options.all }, headers: { "x-memhouse-user": options.user } });
+  listMemoriesLegacy(options: { subject?: string; kind?: string; limit?: number; offset?: number; all?: boolean; user?: string; purpose?: string; relationships?: number } = {}): Promise<Memory[]> {
+    return this.call("GET", "/v1/memories", { query: { subject: options.subject, kind: options.kind, limit: options.limit, offset: options.offset, all: options.all }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3592,13 +3642,15 @@ export abstract class GeneratedClient {
    * `POST /v1/memories`. Stability: deprecated.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    *
    * @deprecated use /v1/remember; sunset: 2027-11-02
    */
-  rememberLegacy(body: RememberRequest, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
-    return this.call("POST", "/v1/memories", { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  rememberLegacy(body: RememberRequest, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
+    return this.call("POST", "/v1/memories", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3610,9 +3662,11 @@ export abstract class GeneratedClient {
    *
    * - `id`: A memory id.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  getMemory(id: string, options: { user?: string } = {}): Promise<Memory> {
-    return this.call("GET", `/v1/memories/${encodeURIComponent(String(id))}`, { headers: { "x-memhouse-user": options.user } });
+  getMemory(id: string, options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<Memory> {
+    return this.call("GET", `/v1/memories/${encodeURIComponent(String(id))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3624,13 +3678,15 @@ export abstract class GeneratedClient {
    *
    * - `id`: A memory id.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    *
    * @deprecated use /v1/revise; sunset: 2027-11-02
    */
-  reviseLegacy(id: string, body: { content: string }, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
-    return this.call("PATCH", `/v1/memories/${encodeURIComponent(String(id))}`, { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  reviseLegacy(id: string, body: { content: string }, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
+    return this.call("PATCH", `/v1/memories/${encodeURIComponent(String(id))}`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3642,12 +3698,14 @@ export abstract class GeneratedClient {
    *
    * - `id`: A memory id.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    *
    * @deprecated use /v1/forget; sunset: 2027-11-02
    */
-  forgetLegacy(id: string, options: { user?: string; actor?: string } = {}): Promise<LegacyDeleted> {
-    return this.call("DELETE", `/v1/memories/${encodeURIComponent(String(id))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  forgetLegacy(id: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<LegacyDeleted> {
+    return this.call("DELETE", `/v1/memories/${encodeURIComponent(String(id))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3669,9 +3727,11 @@ export abstract class GeneratedClient {
    * `GET /v1/policies`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  policies(options: { user?: string } = {}): Promise<PolicyStatus> {
-    return this.call("GET", "/v1/policies", { headers: { "x-memhouse-user": options.user } });
+  policies(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<PolicyStatus> {
+    return this.call("GET", "/v1/policies", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3682,10 +3742,12 @@ export abstract class GeneratedClient {
    * `POST /v1/policies`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  proposePolicy(body: PolicySpecRequest, options: { user?: string; actor?: string } = {}): Promise<PolicySpecRecord> {
-    return this.call("POST", "/v1/policies", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  proposePolicy(body: PolicySpecRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<PolicySpecRecord> {
+    return this.call("POST", "/v1/policies", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3696,10 +3758,12 @@ export abstract class GeneratedClient {
    * `POST /v1/policies/diff`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  diffPolicies(body: PolicyDiffRequest, options: { user?: string; actor?: string } = {}): Promise<PolicyDiff> {
-    return this.call("POST", "/v1/policies/diff", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  diffPolicies(body: PolicyDiffRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<PolicyDiff> {
+    return this.call("POST", "/v1/policies/diff", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3710,10 +3774,12 @@ export abstract class GeneratedClient {
    * `POST /v1/policies/rollback`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  rollbackPolicy(body: RollbackRequest, options: { user?: string; actor?: string } = {}): Promise<CompiledPolicy> {
-    return this.call("POST", "/v1/policies/rollback", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  rollbackPolicy(body: RollbackRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<CompiledPolicy> {
+    return this.call("POST", "/v1/policies/rollback", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3724,10 +3790,12 @@ export abstract class GeneratedClient {
    * `POST /v1/policies/validate`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  validatePolicy(body: PolicySpecRequest, options: { user?: string; actor?: string } = {}): Promise<PolicyValidation> {
-    return this.call("POST", "/v1/policies/validate", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  validatePolicy(body: PolicySpecRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<PolicyValidation> {
+    return this.call("POST", "/v1/policies/validate", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3739,10 +3807,12 @@ export abstract class GeneratedClient {
    *
    * - `version`: The spec version, e.g. `3`.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  approvePolicy(version: string, options: { user?: string; actor?: string } = {}): Promise<CompiledPolicy> {
-    return this.call("POST", `/v1/policies/${encodeURIComponent(String(version))}/approve`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  approvePolicy(version: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<CompiledPolicy> {
+    return this.call("POST", `/v1/policies/${encodeURIComponent(String(version))}/approve`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3753,9 +3823,11 @@ export abstract class GeneratedClient {
    * `GET /v1/principals`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  listPrincipals(options: { user?: string } = {}): Promise<PrincipalInfo[]> {
-    return this.call("GET", "/v1/principals", { headers: { "x-memhouse-user": options.user } });
+  listPrincipals(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<PrincipalInfo[]> {
+    return this.call("GET", "/v1/principals", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3767,10 +3839,12 @@ export abstract class GeneratedClient {
    *
    * - `id`: A principal id, e.g. `agent:support-bot` (URL-encoded).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  putPrincipal(id: string, body: PrincipalRequest, options: { user?: string; actor?: string } = {}): Promise<PrincipalInfo> {
-    return this.call("PUT", `/v1/principals/${encodeURIComponent(String(id))}`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  putPrincipal(id: string, body: PrincipalRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<PrincipalInfo> {
+    return this.call("PUT", `/v1/principals/${encodeURIComponent(String(id))}`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3782,10 +3856,12 @@ export abstract class GeneratedClient {
    *
    * - `id`: A principal id, e.g. `agent:support-bot` (URL-encoded).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  disablePrincipal(id: string, options: { user?: string; actor?: string } = {}): Promise<PrincipalInfo> {
-    return this.call("POST", `/v1/principals/${encodeURIComponent(String(id))}/disable`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  disablePrincipal(id: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<PrincipalInfo> {
+    return this.call("POST", `/v1/principals/${encodeURIComponent(String(id))}/disable`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3797,10 +3873,12 @@ export abstract class GeneratedClient {
    *
    * - `id`: A principal id, e.g. `agent:support-bot` (URL-encoded).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  enablePrincipal(id: string, options: { user?: string; actor?: string } = {}): Promise<PrincipalInfo> {
-    return this.call("POST", `/v1/principals/${encodeURIComponent(String(id))}/enable`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  enablePrincipal(id: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<PrincipalInfo> {
+    return this.call("POST", `/v1/principals/${encodeURIComponent(String(id))}/enable`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3811,11 +3889,13 @@ export abstract class GeneratedClient {
    * `POST /v1/promote`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  promote(body: PromoteRequest, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
-    return this.call("POST", "/v1/promote", { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  promote(body: PromoteRequest, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
+    return this.call("POST", "/v1/promote", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3826,9 +3906,11 @@ export abstract class GeneratedClient {
    * `GET /v1/providers`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  providers(options: { user?: string } = {}): Promise<ProviderInfo[]> {
-    return this.call("GET", "/v1/providers", { headers: { "x-memhouse-user": options.user } });
+  providers(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<ProviderInfo[]> {
+    return this.call("GET", "/v1/providers", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3842,9 +3924,11 @@ export abstract class GeneratedClient {
    * - `options.limit`: Rows per page, 1 to 500 (default 100).
    * - `options.cursor`: `next_cursor` of the previous page.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  providerIds(name: string, options: { limit?: number; cursor?: string; user?: string } = {}): Promise<ExternalIdPage> {
-    return this.call("GET", `/v1/providers/${encodeURIComponent(String(name))}/ids`, { query: { limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user } });
+  providerIds(name: string, options: { limit?: number; cursor?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<ExternalIdPage> {
+    return this.call("GET", `/v1/providers/${encodeURIComponent(String(name))}/ids`, { query: { limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3855,10 +3939,12 @@ export abstract class GeneratedClient {
    * `POST /v1/recall`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  recall(body: RecallRequest, options: { user?: string; actor?: string } = {}): Promise<RecallResult> {
-    return this.call("POST", "/v1/recall", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  recall(body: RecallRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<RecallResult> {
+    return this.call("POST", "/v1/recall", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3870,9 +3956,11 @@ export abstract class GeneratedClient {
    *
    * - `id`: A recall id (`recall_id`).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  explainRecall(id: string, options: { user?: string } = {}): Promise<RecallExplanation> {
-    return this.call("GET", `/v1/recalls/${encodeURIComponent(String(id))}/explanation`, { headers: { "x-memhouse-user": options.user } });
+  explainRecall(id: string, options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<RecallExplanation> {
+    return this.call("GET", `/v1/recalls/${encodeURIComponent(String(id))}/explanation`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3891,23 +3979,27 @@ export abstract class GeneratedClient {
    * - `options.limit`: 1 to 1000 (default 50).
    * - `options.cursor`: `next_cursor` of the previous page.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  listRelationships(options: { id?: string; source?: string; relation?: string; object?: string; consent?: string; includeEnded?: boolean; limit?: number; cursor?: string; user?: string } = {}): Promise<RelationshipPage> {
-    return this.call("GET", "/v1/relationships", { query: { id: options.id, source: options.source, relation: options.relation, object: options.object, consent: options.consent, include_ended: options.includeEnded, limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user } });
+  listRelationships(options: { id?: string; source?: string; relation?: string; object?: string; consent?: string; includeEnded?: boolean; limit?: number; cursor?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<RelationshipPage> {
+    return this.call("GET", "/v1/relationships", { query: { id: options.id, source: options.source, relation: options.relation, object: options.object, consent: options.consent, include_ended: options.includeEnded, limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
    * Record a relationship.
    *
-   * `member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02), and no request is decided by relationships yet. Audited as `relationship.create`. Needs `relationship:manage`.
+   * `member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02). Requests are decided by relationships where `access.authorizer` is `rebac`; elsewhere they are only kept. Audited as `relationship.create`. Needs `relationship:manage`.
    *
    * `POST /v1/relationships`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  createRelationship(body: RelationshipRequest, options: { user?: string; actor?: string } = {}): Promise<Relationship> {
-    return this.call("POST", "/v1/relationships", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  createRelationship(body: RelationshipRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<Relationship> {
+    return this.call("POST", "/v1/relationships", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3918,10 +4010,12 @@ export abstract class GeneratedClient {
    * `POST /v1/relationships/end`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  endRelationships(body: RelationshipFilter, options: { user?: string; actor?: string } = {}): Promise<RelationshipsEnded> {
-    return this.call("POST", "/v1/relationships/end", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  endRelationships(body: RelationshipFilter, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<RelationshipsEnded> {
+    return this.call("POST", "/v1/relationships/end", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3932,11 +4026,13 @@ export abstract class GeneratedClient {
    * `POST /v1/remember`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  remember(body: RememberRequest, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
-    return this.call("POST", "/v1/remember", { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  remember(body: RememberRequest, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
+    return this.call("POST", "/v1/remember", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3947,10 +4043,12 @@ export abstract class GeneratedClient {
    * `POST /v1/review`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  review(body: ReviewRequest, options: { user?: string; actor?: string } = {}): Promise<ReviewResult> {
-    return this.call("POST", "/v1/review", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  review(body: ReviewRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<ReviewResult> {
+    return this.call("POST", "/v1/review", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3965,9 +4063,11 @@ export abstract class GeneratedClient {
    * - `options.limit`: 1 to 200 (default 50).
    * - `options.cursor`: `next_cursor` of the previous page.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  reviewQueue(options: { status?: string; subject?: string; limit?: number; cursor?: string; user?: string } = {}): Promise<MemoryPage> {
-    return this.call("GET", "/v1/review/queue", { query: { status: options.status, subject: options.subject, limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user } });
+  reviewQueue(options: { status?: string; subject?: string; limit?: number; cursor?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<MemoryPage> {
+    return this.call("GET", "/v1/review/queue", { query: { status: options.status, subject: options.subject, limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -3978,11 +4078,13 @@ export abstract class GeneratedClient {
    * `POST /v1/revise`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.idempotencyKey`: 1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  revise(body: ReviseRequest, options: { user?: string; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
-    return this.call("POST", "/v1/revise", { body, headers: { "x-memhouse-user": options.user, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
+  revise(body: ReviseRequest, options: { user?: string; purpose?: string; relationships?: number; idempotencyKey?: string; actor?: string } = {}): Promise<RememberResult> {
+    return this.call("POST", "/v1/revise", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "Idempotency-Key": options.idempotencyKey, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -3993,9 +4095,11 @@ export abstract class GeneratedClient {
    * `GET /v1/session`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  session(options: { user?: string } = {}): Promise<SessionInfo> {
-    return this.call("GET", "/v1/session", { headers: { "x-memhouse-user": options.user } });
+  session(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<SessionInfo> {
+    return this.call("GET", "/v1/session", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4006,10 +4110,12 @@ export abstract class GeneratedClient {
    * `POST /v1/session`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  openSession(options: { user?: string; actor?: string } = {}): Promise<SessionInfo> {
-    return this.call("POST", "/v1/session", { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  openSession(options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<SessionInfo> {
+    return this.call("POST", "/v1/session", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -4020,11 +4126,13 @@ export abstract class GeneratedClient {
    * `DELETE /v1/session`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    * - `csrf`: The session's CSRF token (`csrf_token` of `GET /v1/session`). Every request made with the session cookie that is not a `GET` must carry it; a request made with a key or token does not.
    */
-  closeSession(csrf: string, options: { user?: string; actor?: string } = {}): Promise<SessionClosed> {
-    return this.call("DELETE", "/v1/session", { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor, "x-memhouse-csrf": csrf } });
+  closeSession(csrf: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<SessionClosed> {
+    return this.call("DELETE", "/v1/session", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor, "x-memhouse-csrf": csrf } });
   }
 
   /**
@@ -4035,9 +4143,11 @@ export abstract class GeneratedClient {
    * `GET /v1/stats`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  stats(options: { user?: string } = {}): Promise<Stats> {
-    return this.call("GET", "/v1/stats", { headers: { "x-memhouse-user": options.user } });
+  stats(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<Stats> {
+    return this.call("GET", "/v1/stats", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4048,9 +4158,11 @@ export abstract class GeneratedClient {
    * `GET /v1/subjects`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  listSubjects(options: { user?: string } = {}): Promise<SubjectCount[]> {
-    return this.call("GET", "/v1/subjects", { headers: { "x-memhouse-user": options.user } });
+  listSubjects(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<SubjectCount[]> {
+    return this.call("GET", "/v1/subjects", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4062,12 +4174,14 @@ export abstract class GeneratedClient {
    *
    * - `subject`: A subject, e.g. `customer:acme` (URL-encoded).
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    *
    * @deprecated use /v1/forget; sunset: 2027-11-02
    */
-  eraseSubjectLegacy(subject: string, options: { user?: string; actor?: string } = {}): Promise<LegacyDeleted> {
-    return this.call("DELETE", `/v1/subjects/${encodeURIComponent(String(subject))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  eraseSubjectLegacy(subject: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<LegacyDeleted> {
+    return this.call("DELETE", `/v1/subjects/${encodeURIComponent(String(subject))}`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -4083,9 +4197,11 @@ export abstract class GeneratedClient {
    * - `options.limit`: 1 to 1000 (default 50).
    * - `options.cursor`: `next_cursor` of the previous page.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  listMemories(subject: string, options: { kinds?: string; includeInactive?: boolean; limit?: number; cursor?: string; user?: string } = {}): Promise<MemoryPage> {
-    return this.call("GET", `/v1/subjects/${encodeURIComponent(String(subject))}/memories`, { query: { kinds: options.kinds, include_inactive: options.includeInactive, limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user } });
+  listMemories(subject: string, options: { kinds?: string; includeInactive?: boolean; limit?: number; cursor?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<MemoryPage> {
+    return this.call("GET", `/v1/subjects/${encodeURIComponent(String(subject))}/memories`, { query: { kinds: options.kinds, include_inactive: options.includeInactive, limit: options.limit, cursor: options.cursor }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4099,9 +4215,11 @@ export abstract class GeneratedClient {
    * - `options.key`: Only this preference key.
    * - `options.session`: Also the preferences set in this session.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  preferences(subject: string, options: { key?: string; session?: string; user?: string } = {}): Promise<EffectivePreference[]> {
-    return this.call("GET", `/v1/subjects/${encodeURIComponent(String(subject))}/preferences`, { query: { key: options.key, session: options.session }, headers: { "x-memhouse-user": options.user } });
+  preferences(subject: string, options: { key?: string; session?: string; user?: string; purpose?: string; relationships?: number } = {}): Promise<EffectivePreference[]> {
+    return this.call("GET", `/v1/subjects/${encodeURIComponent(String(subject))}/preferences`, { query: { key: options.key, session: options.session }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4112,9 +4230,11 @@ export abstract class GeneratedClient {
    * `GET /v1/templates`. Stability: preview.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  templates(options: { user?: string } = {}): Promise<TemplateList> {
-    return this.call("GET", "/v1/templates", { headers: { "x-memhouse-user": options.user } });
+  templates(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<TemplateList> {
+    return this.call("GET", "/v1/templates", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4126,10 +4246,12 @@ export abstract class GeneratedClient {
    *
    * - `name`: A template's name, e.g. `support`.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  installTemplate(name: string, body?: TemplateInstallRequest, options: { user?: string; actor?: string } = {}): Promise<TemplateResult> {
-    return this.call("POST", `/v1/templates/${encodeURIComponent(String(name))}/install`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  installTemplate(name: string, body?: TemplateInstallRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<TemplateResult> {
+    return this.call("POST", `/v1/templates/${encodeURIComponent(String(name))}/install`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -4141,10 +4263,12 @@ export abstract class GeneratedClient {
    *
    * - `name`: A template's name, e.g. `support`.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  rollbackTemplate(name: string, options: { user?: string; actor?: string } = {}): Promise<TemplateResult> {
-    return this.call("POST", `/v1/templates/${encodeURIComponent(String(name))}/rollback`, { headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  rollbackTemplate(name: string, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<TemplateResult> {
+    return this.call("POST", `/v1/templates/${encodeURIComponent(String(name))}/rollback`, { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -4156,10 +4280,12 @@ export abstract class GeneratedClient {
    *
    * - `name`: A template's name, e.g. `support`.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  upgradeTemplate(name: string, body?: TemplateInstallRequest, options: { user?: string; actor?: string } = {}): Promise<TemplateResult> {
-    return this.call("POST", `/v1/templates/${encodeURIComponent(String(name))}/upgrade`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  upgradeTemplate(name: string, body?: TemplateInstallRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<TemplateResult> {
+    return this.call("POST", `/v1/templates/${encodeURIComponent(String(name))}/upgrade`, { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -4170,10 +4296,12 @@ export abstract class GeneratedClient {
    * `POST /v1/tokens`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    * - `options.actor`: (deprecated) Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.
    */
-  issueToken(body: TokenRequest, options: { user?: string; actor?: string } = {}): Promise<TokenResponse> {
-    return this.call("POST", "/v1/tokens", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-actor": options.actor } });
+  issueToken(body: TokenRequest, options: { user?: string; purpose?: string; relationships?: number; actor?: string } = {}): Promise<TokenResponse> {
+    return this.call("POST", "/v1/tokens", { body, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships, "x-memhouse-actor": options.actor } });
   }
 
   /**
@@ -4187,9 +4315,11 @@ export abstract class GeneratedClient {
    * - `options.to`: End of the window (RFC 3339). Default: now.
    * - `options.groupBy`: `agent`: the same counts per principal as well.
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  usage(options: { from?: string; to?: string; groupBy?: "agent"; user?: string } = {}): Promise<UsageReport> {
-    return this.call("GET", "/v1/usage", { query: { from: options.from, to: options.to, group_by: options.groupBy }, headers: { "x-memhouse-user": options.user } });
+  usage(options: { from?: string; to?: string; groupBy?: "agent"; user?: string; purpose?: string; relationships?: number } = {}): Promise<UsageReport> {
+    return this.call("GET", "/v1/usage", { query: { from: options.from, to: options.to, group_by: options.groupBy }, headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 
   /**
@@ -4200,8 +4330,10 @@ export abstract class GeneratedClient {
    * `GET /v1/whoami`. Stability: stable.
    *
    * - `options.user`: The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.
+   * - `options.purpose`: What the access is needed for. Under `access.authorizer = "rebac"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.
+   * - `options.relationships`: The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.
    */
-  whoami(options: { user?: string } = {}): Promise<WhoAmI> {
-    return this.call("GET", "/v1/whoami", { headers: { "x-memhouse-user": options.user } });
+  whoami(options: { user?: string; purpose?: string; relationships?: number } = {}): Promise<WhoAmI> {
+    return this.call("GET", "/v1/whoami", { headers: { "x-memhouse-user": options.user, "x-memhouse-purpose": options.purpose, "x-memhouse-relationships": options.relationships } });
   }
 }

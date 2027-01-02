@@ -32,6 +32,26 @@
           "type": "string"
         }
       },
+      "Purpose": {
+        "description": "What the access is needed for. Under `access.authorizer = \"rebac\"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.",
+        "in": "header",
+        "name": "x-memhouse-purpose",
+        "required": false,
+        "schema": {
+          "maxLength": 200,
+          "type": "string"
+        }
+      },
+      "Relationships": {
+        "description": "The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.",
+        "in": "header",
+        "name": "x-memhouse-relationships",
+        "required": false,
+        "schema": {
+          "minimum": 0,
+          "type": "integer"
+        }
+      },
       "User": {
         "description": "The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.",
         "in": "header",
@@ -4426,7 +4446,7 @@
             "type": "string"
           },
           "authorizer": {
-            "description": "The authorizer that decided (`scope`; `rebac` from G27).",
+            "description": "The authorizer that decided (`scope` or `rebac`).",
             "type": "string"
           },
           "cut": {
@@ -4485,12 +4505,27 @@
             "description": "The principal that recalled.",
             "type": "string"
           },
+          "purpose": {
+            "description": "What the caller said it needed the memory for.",
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "query": {
             "type": "string"
           },
           "recall_id": {
             "format": "uuid",
             "type": "string"
+          },
+          "relationships": {
+            "description": "The chain of relationships that allowed the recall, from the principal to the subject.",
+            "items": {
+              "format": "uuid",
+              "type": "string"
+            },
+            "type": "array"
           },
           "rerank_skipped": {
             "description": "Reranking was asked for and left out (`deadline` or `failed`): the returned records are\nin fused order.",
@@ -7264,6 +7299,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -7341,6 +7382,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -7429,6 +7476,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -7509,6 +7562,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -7609,6 +7668,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -7731,6 +7796,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -7829,6 +7900,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -7926,6 +8003,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -8016,6 +8099,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -8105,6 +8194,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -8192,6 +8287,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -8315,6 +8416,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -8393,6 +8500,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -8504,6 +8617,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -8602,6 +8721,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -8734,6 +8859,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -8812,6 +8943,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -8943,6 +9080,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -9060,6 +9203,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -9180,6 +9329,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -9339,6 +9494,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -9430,6 +9591,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -9567,6 +9734,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -9674,6 +9847,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -9779,6 +9958,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -9946,6 +10131,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -10021,6 +10212,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -10121,6 +10318,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -10233,6 +10436,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -10341,6 +10550,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -10452,6 +10667,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -10560,6 +10781,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -10649,6 +10876,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -10770,6 +11003,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -10889,6 +11128,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -10997,6 +11242,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -11130,6 +11381,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -11239,6 +11496,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -11336,6 +11599,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -11445,6 +11714,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -11618,6 +11893,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -11698,11 +11979,17 @@
         "x-stability": "preview"
       },
       "post": {
-        "description": "`member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02), and no request is decided by relationships yet. Audited as `relationship.create`. Needs `relationship:manage`.",
+        "description": "`member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02). Requests are decided by relationships where `access.authorizer` is `rebac`; elsewhere they are only kept. Audited as `relationship.create`. Needs `relationship:manage`.",
         "operationId": "createRelationship",
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -11805,6 +12092,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -11903,6 +12196,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -12026,6 +12325,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -12184,6 +12489,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -12271,6 +12582,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/IdempotencyKey"
@@ -12406,6 +12723,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           },
           {
@@ -12500,6 +12823,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -12592,6 +12921,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -12678,6 +13013,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -12755,6 +13096,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -12845,6 +13192,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -12974,6 +13327,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -13088,6 +13447,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -13178,6 +13543,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -13264,6 +13635,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -13395,6 +13772,12 @@
             "$ref": "#/components/parameters/User"
           },
           {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
+          },
+          {
             "$ref": "#/components/parameters/Actor"
           }
         ],
@@ -13512,6 +13895,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -13632,6 +14021,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           },
           {
             "$ref": "#/components/parameters/Actor"
@@ -13784,6 +14179,12 @@
           },
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {
@@ -13871,6 +14272,12 @@
         "parameters": [
           {
             "$ref": "#/components/parameters/User"
+          },
+          {
+            "$ref": "#/components/parameters/Purpose"
+          },
+          {
+            "$ref": "#/components/parameters/Relationships"
           }
         ],
         "responses": {

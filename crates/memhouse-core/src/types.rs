@@ -1767,8 +1767,14 @@ pub struct RecallRecord {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub user: Option<String>,
     pub policy_version: String,
-    /// The authorizer that decided (`scope`; `rebac` from G27).
+    /// The authorizer that decided (`scope` or `rebac`).
     pub authorizer: String,
+    /// What the caller said it needed the memory for.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub purpose: Option<String>,
+    /// The chain of relationships that allowed the recall, from the principal to the subject.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationships: Vec<Uuid>,
     pub query: String,
     pub k: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]

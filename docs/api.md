@@ -26,7 +26,7 @@ added recall explanations and `/metrics`; 1.3 added policies; 1.4 the write pipe
 session working memory, scope inheritance and preferences, promotion and grants; 1.6 ranking and
 packing: `render_format`, the `duplicate` exclusion reason, score features in explanations, and
 the token budget as a hard cap; 1.7 the evaluation gate: `write_gate.corrections` in a policy
-spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status; 1.18 the error code `budget_exceeded` (429), for extensions of the server; 1.19 as preview [relationships](#relationships): `GET` and `POST /v1/relationships`, `POST /v1/relationships/end` and the `relationship:manage` permission). The machine-readable contract is the OpenAPI 3.1 document at
+spec, and an approval refused with `409` when the tenant's suites degrade; 1.8 languages: `language` on a record and `language.enabled` in a policy spec; 1.9 the coding template: `POST /v1/code/touched`, `/v1/code/changed` and `/v1/code/revalidate`, `stale_since` on a record, `include_stale` and `paths` on a recall, and the `stale` and `task` exclusion reasons; 1.10 the admin console: `/v1/session`, `GET /v1/review/queue`, `content` on a review, `/v1/principals`, `/v1/keys`, `/v1/eval/*`, `/v1/advisor` and the `principal:manage` permission; 1.11 Governance II: `untrusted` on a forget, `held` and `deletion_id` on its answer, and `retention.scopes`, `redaction.actions` and `write_gate.untrusted_sources` in a policy spec; 1.12 `rerank_skipped` on a recall and its explanation; 1.13 the `context` render format and `instructions` on a recall's answer; 1.14 context providers: `GET /v1/providers` and `GET /v1/providers/{name}/ids`; 1.15 template packages: `GET /v1/templates` and `POST /v1/templates/{name}/install`, `…/upgrade` and `…/rollback`; 1.16 commitments held until fulfilled and the org partition: `commitment` and `org` on a recall hit, `types.commitment.hold_until_fulfilled`, `default_due_days`, `manual_fulfilment` and `recall.org_subjects` in a policy spec, `settled` in a provider's sync counters, and `candidate` as a review's answer for an accepted commitment; 1.17 the usage meter and budgets: `GET /v1/usage`, the error code `quota_exceeded` (507), and `deferred` in the enrichment status; 1.18 the error code `budget_exceeded` (429), for extensions of the server; 1.19 as preview [relationships](#relationships): `GET` and `POST /v1/relationships`, `POST /v1/relationships/end` the `relationship:manage` permission, the headers `x-memhouse-purpose` and `x-memhouse-relationships`, and `purpose` and `relationships` in a recall's explanation). The machine-readable contract is the OpenAPI 3.1 document at
 `GET /v1/openapi.json`, also kept in the repository as [`api/openapi.json`](../api/openapi.json)
 and printed by `memhouse openapi`. It is generated from the request and response types, so it
 can't drift from the code. What may change, and how changes are announced, is in the
@@ -917,9 +917,10 @@ or promote them. `grant:manage` is a permission of admins.
 ## Relationships
 
 API 1.19, preview. A relationship says that a principal, or a group of principals, stands in a
-relation to a subject. **No request is decided by relationships yet**: until the authorizer that
-reads them is there, access stays with the [roles and subject patterns](#conventions) of a
-principal, and these routes only keep the record.
+relation to a subject. They decide about requests where the configuration has
+`[access] authorizer = "rebac"` ([access by relationship](governance.md#access-by-relationship));
+elsewhere access stays with the [roles and subject patterns](#conventions) of a principal, and these
+routes only keep the record.
 
 | Call | Needs | Returns |
 |---|---|---|
@@ -947,6 +948,17 @@ changes are audited (`relationship.create`, `relationship.end`), and neither wri
 `relationship:manage` is a permission of admins. An API key carries the permissions it was made with:
 for these routes, [make a new one](#principals-and-keys). Relationships are erased with their tenant.
 Erasing a subject does not end its relationships; end them by `object`.
+
+Two headers, on any call, matter where relationships decide:
+
+| Header | Meaning |
+|---|---|
+| `x-memhouse-purpose` | what the access is needed for, up to 200 characters. A relationship with a `purpose` counts only for a call that states the same one. The caller's word is taken for it, and it is kept in the recall's explanation |
+| `x-memhouse-relationships` | a `changed` number: the call is decided from relationships at least that new, in whichever process it arrives, or answered with `503`. Send the number a change returned to be sure that the change counts |
+
+A call that no relationship allows is a `403`, like any other refusal. The explanation of a recall
+(`GET /v1/recalls/{id}/explanation`) shows in `relationships` the chain that allowed it. If the relationships can't be read, the call is
+a `503` and nothing is served.
 
 ## Code
 

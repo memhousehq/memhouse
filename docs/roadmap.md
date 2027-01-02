@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 133 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 135 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -183,7 +183,7 @@ register (ACC, G27 and G28), enterprise security (G29), and all of Scale (G31 to
    | Seam | Introduced in | Simple implementation now | Scale implementation later |
    |---|---|---|---|
    | `Store` | exists | Postgres | SQLite (G16), sharded Postgres (G32), MongoDB/Vespa (G33) |
-   | `Authorizer` | G06 | roles and scopes on API keys | relationship store, ReBAC (G27) |
+   | `Authorizer` | G06 | roles and scopes on API keys; relationships (G27, off by default) | access-policy register (G28) |
    | `PolicySource` | G08 | policy files in the database | decision register (G28) |
    | `IntakeQueue` | G10 | Postgres job table | durable log (G31) |
    | `JobRunner` | G10 | in-process workers | workflow engine (G31) |
@@ -4485,8 +4485,9 @@ hosted checks; what changed:
   **TR-GW-04**, **TR-RQ-04**.
 - **Deliverables:**
   - [x] relationship store (split from the line below on 2 January 2027)
-  - [ ] ~~relationship store and~~ change stream; `RebacAuthorizer`
-  - [ ] differential test: the engine's decisions equal a brute-force reference on 10 million generated cases (the evaluator's do, 2 January 2027; open: the same through the authorizer)
+  - [x] ~~relationship store and~~ change stream; `RebacAuthorizer`
+  - [ ] following a subject link needs a relationship with the linked subject too (ACC-06; added 2 January 2027)
+  - [x] differential test: the engine's decisions equal a brute-force reference on 10 million generated cases
 - **Done when:** a revocation probe sees denial within 5 s p99; authorization p95 ≤ 10 ms; the guard passes with ReBAC on.
 - **Guard:** T1. **Depends on:** G26.
 - **Progress (2027-01-02):** started while G26 waits for its paid runs (decided by the user that day).
@@ -4506,6 +4507,24 @@ hosted checks; what changed:
     and the consistency token will use (TR-AZ-03).
   - Governance: 133 checks (Lite 127 applicable), one new: `relationships` (ACC-02: no memory record
     is written).
+- **Progress (2027-01-02, second part):** `RebacAuthorizer`, off by default (`[access] authorizer =
+  "rebac"`, [governance.md](governance.md#access-by-relationship)).
+  - It asks the role and scope rules first and only takes away from them. Administrators need no
+    relationship. An agent acting for a user needs the user's relationship and stays within the
+    user's own limits (ACC-09).
+  - Change stream: the number of the tenant's newest change, read at most once a second
+    ([ADR 0005](adr/0005-authorization-store.md) says why not `LISTEN`). The same number is the
+    consistency token (`x-memhouse-relationships`).
+  - The chain that allowed a recall is in its explanation (TR-AZ-04). If the relationships can't be
+    read, nothing is served (`503`).
+  - Its decisions, caches included, equal a second set of rules on 10 million generated cases
+    (`MEMHOUSE_REBAC_CASES=10000000 cargo test --release -p memhouse-store-sqlite --test rebac`, 23 s).
+  - Governance: 135 checks (Lite 129 applicable), two new. `relationship_access`: 20 of 20 cases.
+    `relationship_revocation`, among 50,000 relationships in a debug build: 200 ended in one process
+    stop counting in another within 1 s at p99 on both databases, in each of five runs; an uncached
+    decision takes up to 1.0 ms (Postgres) and 0.3 ms (Lite) at p95. The first measurement missed the limit (29 ms on Postgres, 163
+    ms on Lite): the queries read all of the tenant's relationships, and now start from the names.
+  - Open: links (ACC-06), the guard with ReBAC on, queries across subjects.
 
 #### G28 — Access Policy Decision Register
 

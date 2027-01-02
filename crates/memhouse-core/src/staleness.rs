@@ -607,6 +607,8 @@ impl Engine {
                 user: ctx.user.clone(),
                 denied_labels: ctx.denied_labels.clone(),
                 authorizer: ctx.authorizer.clone(),
+                purpose: ctx.purpose.clone(),
+                relationships: ctx.relationships.clone(),
                 shared_agents: ctx.shared_agents.clone(),
                 // A file's related memories are the repository's own.
                 org: Some(vec![]),
@@ -645,12 +647,15 @@ impl Engine {
             kinds: vec![],
             propose_only: false,
             shared_agents: vec![],
+            relationships: vec![],
         };
         let ctx = RecallContext {
             principal: req.actor.clone().unwrap_or_else(|| "api".into()),
             user: None,
             denied_labels,
             authorizer: "operator".into(),
+            purpose: None,
+            relationships: vec![],
             shared_agents: vec![],
             org: Some(vec![]),
         };

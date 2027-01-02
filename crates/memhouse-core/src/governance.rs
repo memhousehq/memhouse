@@ -1371,6 +1371,8 @@ pub mod evidence {
         ("promotion", "MEM-05"),
         ("agent_grants", "INT-06"),
         ("relationships", "ACC-01 / ACC-02 (G27)"),
+        ("relationship_access", "ACC-01 / ACC-09 / SCALE-04 / TR-AZ-04 (G27)"),
+        ("relationship_revocation", "ACC-03 / GOV-14 / TR-AZ-02 (G27)"),
         ("partitions", "ACC-10"),
         ("ranking_weights", "HYB-05"),
         ("packing_dedup", "ECON-03"),

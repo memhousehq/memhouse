@@ -485,7 +485,7 @@ fn ops(g: &mut SchemaGenerator) -> Vec<Op> {
             path: "/v1/relationships",
             id: "createRelationship",
             summary: "Record a relationship",
-            description: "`member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02), and no request is decided by relationships yet. Audited as `relationship.create`. Needs `relationship:manage`.",
+            description: "`member` puts a principal or a group into a group (a team, a ward, an organisation); every other relation leads from a principal or a group to a subject. It can have a validity, a purpose it is limited to and the consent it rests on. Recording one writes no memory record (ACC-02). Requests are decided by relationships where `access.authorizer` is `rebac`; elsewhere they are only kept. Audited as `relationship.create`. Needs `relationship:manage`.",
             tag: "identity",
             stability: Preview,
             body: Some(relationship_req),
@@ -1231,6 +1231,8 @@ pub fn spec() -> Value {
         let mut params = op.params.clone();
         if !op.open {
             params.push(json!({"$ref": "#/components/parameters/User"}));
+            params.push(json!({"$ref": "#/components/parameters/Purpose"}));
+            params.push(json!({"$ref": "#/components/parameters/Relationships"}));
         }
         if op.idempotent {
             params.push(json!({"$ref": "#/components/parameters/IdempotencyKey"}));
@@ -1305,7 +1307,9 @@ pub fn spec() -> Value {
                 "Csrf": {"name": "x-memhouse-csrf", "in": "header", "required": true, "description": "The session's CSRF token (`csrf_token` of `GET /v1/session`). Every request made with the session cookie that is not a `GET` must carry it; a request made with a key or token does not.", "schema": {"type": "string"}},
                 "IdempotencyKey": {"name": "Idempotency-Key", "in": "header", "required": false, "description": "1 to 255 characters. A repeat with the same key and request returns the first response; the same key with another request is a 409. Same as the body's `request_key`.", "schema": {"type": "string", "minLength": 1, "maxLength": 255}},
                 "Actor": {"name": "x-memhouse-actor", "in": "header", "required": false, "deprecated": true, "description": "Ignored since 1.1: the audit actor and `provenance.agent` are the authenticated principal.", "schema": {"type": "string", "maxLength": 80}},
-                "User": {"name": "x-memhouse-user", "in": "header", "required": false, "description": "The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.", "schema": {"type": "string"}}
+                "User": {"name": "x-memhouse-user", "in": "header", "required": false, "description": "The user the call acts for. Accepted only from admins and from agents trusted to act for users (`act_as`); a user's key always acts for that user, a token for its own user.", "schema": {"type": "string"}},
+                "Purpose": {"name": "x-memhouse-purpose", "in": "header", "required": false, "description": "What the access is needed for. Under `access.authorizer = \"rebac\"` a relationship that is limited to a purpose counts only for a call that states it. Kept in the recall's explanation.", "schema": {"type": "string", "maxLength": 200}},
+                "Relationships": {"name": "x-memhouse-relationships", "in": "header", "required": false, "description": "The `changed` number of a relationship that was recorded or ended: the call is decided from relationships at least as new as that change, or answered with `503`.", "schema": {"type": "integer", "minimum": 0}}
             },
             "securitySchemes": {
                 "bearer": {"type": "http", "scheme": "bearer", "description": "`Authorization: Bearer <key or token>`: a principal's API key (`mh_…`, from `memhouse key create`), a short-lived agent token (`mht.…`, from `POST /v1/tokens`), or a bootstrap key from `[server] api_keys`."},

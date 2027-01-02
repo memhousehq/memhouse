@@ -658,6 +658,10 @@ Principals and their keys live in the database (`memhouse principal`, `memhouse 
 | `admission` | `auto` | how agents' proposals are committed (GOV-08). `auto`: the engine commits each one once it has passed the write gate. `review`: they stay `candidate` until a principal with `memory:review` calls `POST /v1/review`. Conversation rounds are always admitted by the engine. |
 | `token_ttl_secs` | 900 | lifetime of agent tokens from `POST /v1/tokens`; 1 to 3600 |
 | `denied_labels.agent`, `.user`, `.admin` | `[]` | labels every principal of that kind may never read or write, on top of `[governance] denied_labels` and the principal's own |
+| `authorizer` | `scope` | what decides about a request. `scope`: the principal's role, permissions, subject patterns, kinds and labels. `rebac`: those, and then a [relationship](governance.md#access-by-relationship) to the subject, for everybody but administrators. Preview |
+| `relationships.relations` | `{}` | under `rebac`: what each relation gives, `read` or `write` (which includes reading), such as `treats = "write"`. At least one is needed; a relation that is not named gives nothing |
+| `relationships.subjects` | `["*"]` | under `rebac`: the subjects that need a relationship, as exact names or prefixes ending in `*`. About the others the principal's own subject patterns decide alone |
+| `relationships.exempt` | `[]` | under `rebac`: principals that need no relationship while they act for no other user, such as the principal of a [context provider](governance.md#context-providers-and-imports) |
 
 ```toml
 [access]
@@ -666,6 +670,21 @@ token_ttl_secs = 600
 
 [access.denied_labels]
 agent = ["hr", "health"]
+```
+
+Access by relationship for the subjects that start with `patient:`:
+
+```toml
+[access]
+authorizer = "rebac"
+
+[access.relationships]
+subjects = ["patient:*"]
+exempt = ["agent:ehr-sync"]
+
+[access.relationships.relations]
+treats = "write"
+reviews = "read"
 ```
 
 **The baseline floor.** Some settings can only be made stricter (TR-CORE-05). Start-up refuses a

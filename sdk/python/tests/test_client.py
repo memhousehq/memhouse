@@ -50,6 +50,13 @@ def test_the_client_user_is_sent_unless_the_call_names_another():
     assert sent.requests[0]["headers"]["x-memhouse-actor"] == "support-bot"
 
 
+def test_a_call_states_its_purpose_and_the_change_it_must_know():
+    mh, sent = client({"hits": []})
+    mh.recall({"subject": "patient:1", "query": "allergies"}, purpose="treatment", relationships=7)
+    headers = sent.requests[0]["headers"]
+    assert (headers["x-memhouse-purpose"], headers["x-memhouse-relationships"]) == ("treatment", "7")
+
+
 def test_a_text_answer_is_returned_as_text():
     mh, sent = client("memhouse_up 1\n")
     assert mh.metrics() == "memhouse_up 1\n"

@@ -78,7 +78,7 @@ impl Engine {
         req.tenant = Some(tenant.to_string());
         let engine = self.previewing().with_policy_pin(tenant, policy);
         let r = match who {
-            Some(who) => Caller { engine, who }.recall(req).await?,
+            Some(who) => Caller { engine, who, purpose: None, relationships_at: 0 }.recall(req).await?,
             None => engine.recall(req).await?,
         };
         Ok(r.hits)

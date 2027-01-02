@@ -13,7 +13,7 @@ import json
 import os
 import urllib.error
 import urllib.request
-from typing import Any, Dict, Optional, Protocol, Tuple
+from typing import Any, Dict, Optional, Protocol, Tuple, Union
 from urllib.parse import urlencode, urljoin, urlsplit
 
 from ._generated import GeneratedClient
@@ -221,7 +221,7 @@ class MemHouse(GeneratedClient):
         path: str,
         query: Optional[Dict[str, Any]] = None,
         body: Any = None,
-        headers: Optional[Dict[str, Optional[str]]] = None,
+        headers: Optional[Dict[str, Union[str, int, None]]] = None,
         text: bool = False,
     ) -> Any:
         sent: Dict[str, str] = {"accept": "text/plain" if text else "application/json", "user-agent": f"memhouse-python/{_SDK_VERSION}"}

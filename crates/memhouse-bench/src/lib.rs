@@ -31,6 +31,7 @@ mod policy_checks;
 mod provider_checks;
 mod quality_checks;
 mod reader;
+mod rebac_checks;
 mod reembed_checks;
 pub mod report;
 pub mod runner;

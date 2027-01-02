@@ -5,8 +5,7 @@
 //! statement itself, so a caller can't widen them.
 //!
 //! [`ScopeAuthorizer`] decides from the principal's role, its key's permissions and its
-//! attributes. Relationship-based decisions (ReBAC, ADR 0005) replace it in G27 behind the same
-//! trait.
+//! attributes. [`crate::rebac::RebacAuthorizer`] adds relationships to it (G27, ADR 0005).
 
 use crate::config::Config;
 use crate::identity::{perm, Identity, PrincipalKind};
@@ -16,6 +15,10 @@ use serde::Serialize;
 
 /// A scope value no record has: the filter for "only records that don't set this field".
 pub const NOBODY: &str = "\u{1}none";
+
+/// The rule of a denial that says nothing about the caller: what decides could not be read
+/// (PR-5). The caller is told to try again, not that it may not.
+pub const UNDECIDED: &str = "undecided";
 
 /// What a caller wants to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -106,6 +109,12 @@ pub struct AccessRequest {
     /// by id on a record the author wrote there. The subject is the verified user, who needs no
     /// subject pattern for these; searching or listing the partition still needs one.
     pub own_partition: bool,
+    /// What the caller says it needs the access for (ACC-01): a relationship that is limited to a
+    /// purpose counts only for a request that states it.
+    pub purpose: Option<String>,
+    /// Decide from relationships at least as new as this change of them (TR-AZ-03); 0 asks for
+    /// nothing.
+    pub relationships_at: u64,
 }
 
 impl AccessRequest {
@@ -155,6 +164,9 @@ pub struct Decision {
     /// given to the caller, for reads only.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub shared_agents: Vec<String>,
+    /// The chain of relationships that allowed it, from the principal to the subject (TR-AZ-04).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub relationships: Vec<uuid::Uuid>,
 }
 
 impl Decision {
@@ -174,6 +186,9 @@ impl Decision {
 pub trait Authorizer: Send + Sync {
     fn name(&self) -> &str;
     async fn authorize(&self, who: &Identity, req: &AccessRequest) -> Decision;
+    /// Relationships of the tenant were changed through this process: what is cached of them is
+    /// checked before it is used again.
+    fn relationships_changed(&self, _tenant: &str) {}
 }
 
 /// Role and scope rules (G06): permissions from the key, tenant from the principal, subjects by
@@ -264,6 +279,7 @@ impl Authorizer for ScopeAuthorizer {
             kinds: p.kinds.clone(),
             propose_only: p.kind == PrincipalKind::Agent && !p.can_commit,
             shared_agents: vec![],
+            relationships: vec![],
         };
         let deny = |mut d: Decision, rule: &str, why: String| {
             d.allowed = false;

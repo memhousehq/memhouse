@@ -87,6 +87,9 @@ pub(crate) struct RecallContext {
     pub user: Option<String>,
     pub denied_labels: Vec<String>,
     pub authorizer: String,
+    /// The purpose the caller stated, and the chain of relationships that allowed the recall.
+    pub purpose: Option<String>,
+    pub relationships: Vec<Uuid>,
     /// Agents whose agent-scoped memory the caller was granted (`shared_key` values).
     pub shared_agents: Vec<String>,
     /// The subjects of the org partition this reader may recall (TPL-02), as the authorizer
@@ -238,7 +241,10 @@ const TASK_REFILL_MORE: usize = 16;
 
 impl Engine {
     pub fn new(store: Arc<dyn Store>, embedder: Arc<dyn Embedder>, reranker: Option<Arc<dyn Reranker>>, cfg: Config) -> Engine {
-        let authorizer = Arc::new(crate::access::ScopeAuthorizer::new(&cfg));
+        let authorizer: Arc<dyn crate::access::Authorizer> = match cfg.access.authorizer {
+            crate::config::AuthorizerKind::Scope => Arc::new(crate::access::ScopeAuthorizer::new(&cfg)),
+            crate::config::AuthorizerKind::Rebac => Arc::new(crate::rebac::RebacAuthorizer::new(&cfg, store.clone())),
+        };
         let cfg = Arc::new(cfg);
         let auth = Arc::new(crate::identity::Authenticator::new(store.clone(), cfg.clone()));
         let policy_source = Arc::new(crate::policy::StorePolicies(store.clone()));
@@ -487,7 +493,7 @@ impl Engine {
         }
     }
 
-    /// Replace the authorizer (ReBAC in G27; tests).
+    /// Replace the authorizer the configuration names (tests).
     pub fn with_authorizer(mut self, a: Arc<dyn crate::access::Authorizer>) -> Engine {
         self.authorizer = a;
         self
@@ -501,7 +507,7 @@ impl Engine {
 
     /// Act as a verified caller: every operation is authorized first.
     pub fn caller(&self, who: crate::identity::Identity) -> crate::caller::Caller {
-        crate::caller::Caller { engine: self.now().clone(), who }
+        crate::caller::Caller { engine: self.now().clone(), who, purpose: None, relationships_at: 0 }
     }
 
     pub fn with_chat(mut self, chat: Option<Arc<dyn ChatModel>>) -> Engine {
@@ -1141,6 +1147,8 @@ impl Engine {
             user: None,
             denied_labels: self.cfg.governance.denied_labels.clone(),
             authorizer: "operator".into(),
+            purpose: None,
+            relationships: vec![],
             shared_agents: vec![],
             org: None,
         };
@@ -1950,6 +1958,8 @@ impl Engine {
                 user: ctx.user,
                 policy_version: policy.version.clone(),
                 authorizer: ctx.authorizer,
+                purpose: ctx.purpose,
+                relationships: ctx.relationships,
                 query: req.query.clone(),
                 k,
                 kinds: req.kinds.clone(),

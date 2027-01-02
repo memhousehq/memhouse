@@ -502,11 +502,70 @@ pub struct AccessConfig {
     /// Lifetime of agent tokens issued by `POST /v1/tokens` (at most 3600).
     pub token_ttl_secs: u64,
     pub denied_labels: RoleLabels,
+    /// What decides about a request: `scope`, the principal's role, permissions, subject patterns,
+    /// kinds and labels, or `rebac`, those and a relationship to the subject (ACC-01).
+    pub authorizer: AuthorizerKind,
+    /// How relationships decide, under `authorizer = "rebac"`.
+    pub relationships: RelationshipAccess,
+}
+
+/// See [`AccessConfig::authorizer`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuthorizerKind {
+    #[default]
+    Scope,
+    Rebac,
+}
+
+/// How relationships decide about access (ACC-01).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RelationshipAccess {
+    /// What each relation gives: `read`, or `write`, which includes it. A relation that is not
+    /// named gives nothing.
+    pub relations: crate::relations::Relations,
+    /// The subjects that need a relationship: exact names, or prefixes ending in `*`. About the
+    /// others the principal's own subject patterns decide alone.
+    pub subjects: Vec<String>,
+    /// Principals that need no relationship while they act for no other user, such as a context
+    /// provider's: their subject patterns decide alone.
+    pub exempt: Vec<String>,
+}
+
+impl Default for RelationshipAccess {
+    fn default() -> Self {
+        RelationshipAccess { relations: Default::default(), subjects: vec!["*".into()], exempt: vec![] }
+    }
+}
+
+impl RelationshipAccess {
+    /// Whether this subject needs a relationship.
+    pub fn decides(&self, subject: &str) -> bool {
+        self.subjects.iter().any(|p| p.strip_suffix('*').map_or(p == subject, |pre| subject.starts_with(pre)))
+    }
+
+    fn validate(&self) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.relations.0.is_empty(),
+            "access.authorizer = \"rebac\" needs at least one relation in [access.relationships.relations], such as treats = \"write\": without one, only administrators have access"
+        );
+        for name in self.relations.0.keys() {
+            crate::relations::relation_name(name)?;
+            anyhow::ensure!(name != crate::relations::MEMBER, "access.relationships.relations can't name \"member\": it only puts a principal into a group");
+        }
+        let pattern = |p: &String| !p.is_empty() && !p.strip_suffix('*').unwrap_or(p).contains('*');
+        anyhow::ensure!(
+            !self.subjects.is_empty() && self.subjects.iter().all(pattern),
+            "access.relationships.subjects is a list of exact subjects, prefixes ending in '*', or \"*\" for all"
+        );
+        Ok(())
+    }
 }
 
 impl Default for AccessConfig {
     fn default() -> Self {
-        AccessConfig { admission: Admission::Auto, token_ttl_secs: 900, denied_labels: RoleLabels::default() }
+        AccessConfig { admission: Admission::Auto, token_ttl_secs: 900, denied_labels: RoleLabels::default(), authorizer: AuthorizerKind::Scope, relationships: Default::default() }
     }
 }
 
@@ -1475,6 +1534,9 @@ impl Config {
         }
         if !self.governance.quarantine_injection {
             anyhow::bail!("governance.quarantine_injection can't be turned off: the injection screen is part of the security baseline");
+        }
+        if self.access.authorizer == AuthorizerKind::Rebac {
+            self.access.relationships.validate()?;
         }
         if self.access.token_ttl_secs == 0 || self.access.token_ttl_secs > 3600 {
             anyhow::bail!("access.token_ttl_secs must be between 1 and 3600 (agent tokens are short-lived)");
