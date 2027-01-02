@@ -52,7 +52,7 @@ Both services remain reachable later through the `Authorizer` seam, without touc
 - **The cache holds relationships, not decisions**, by tenant, principal and subject. The decision is
   taken anew for each request, so a validity ends on time. Nothing is kept longer than 5 seconds.
 - Measured among 50,000 relationships with groups in groups, in a debug build: an uncached decision
-  takes 0.63 ms at p95 on Postgres and 0.18 ms on Lite, and a relationship ended in one process
+  takes up to 1.0 ms at p95 on Postgres and 0.3 ms on Lite, and a relationship ended in one process
   stops counting in another within 1 second at p99 (governance check `relationship_revocation`).
 - The differential test agrees on 10 million generated cases.
 
