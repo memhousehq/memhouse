@@ -25,6 +25,7 @@ pub mod identity;
 pub mod intake;
 pub mod lang;
 pub mod langcheck;
+pub mod links;
 pub mod metrics;
 pub mod migrate;
 pub mod pack;

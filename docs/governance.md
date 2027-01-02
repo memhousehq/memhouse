@@ -825,6 +825,9 @@ member of a team. Everything in the sections above still applies; relationships 
   (TR-AZ-04). Who may no longer recall about the subject may no longer read the explanation either,
   unless they may read the audit log.
 - **The purpose is the caller's word.** It is recorded, not verified.
+- **A [link](api.md#links-between-subjects) between subjects gives no access** (ACC-06). Who treats a
+  mother sees the link to her newborn, and the newborn's memory, only with a relationship to the
+  newborn too.
 
 ## Context providers and imports
 
@@ -898,7 +901,7 @@ memhouse bench run --suite governance
 ```
 
 It runs against an isolated benchmark database and writes a report under `bench-results/`. All
-135 checks pass on the current release on Postgres; on the Lite profile 129 apply and pass, and 6
+136 checks pass on the current release on Postgres; on the Lite profile 130 apply and pass, and 6
 are reported as not applicable ([conformance.md](conformance.md#where-they-run)). The core ones:
 
 | Check | What it proves |
@@ -940,6 +943,7 @@ are reported as not applicable ([conformance.md](conformance.md#where-they-run))
 | `relationships` | recording, listing and ending [relationships](api.md#relationships) between principals and subjects needs `relationship:manage`, stays within the tenant and is audited; 100 recorded and 20 ended ones leave every memory record as it was |
 | `relationship_access` | with `authorizer = "rebac"`, a subject is read and written only through a relationship that gives it, directly or through groups, for its purpose; an agent gets no further than the user it acts for; an unknown change is a `503` (20 cases) |
 | `relationship_revocation` | 200 relationships ended in one process stop counting in another within 5 s at p99; among 50,000 relationships an uncached decision takes 5 ms or less at p95 |
+| `subject_links` | a [link](api.md#links-between-subjects) between two subjects gives no access; it is shown, made and removed only by those who may read or write both ends and read the record that justifies it; it goes with that record, and stays while its subject is under a legal hold (14 cases) |
 | `ranking_weights` | on a controlled set, changing the relevance, recency, confidence or validity weight in the policy changes the order as specified (HYB-05) |
 | `packing_dedup` | over a corpus seeded with duplicates, no two returned memories reach the configured cosine or text-overlap threshold, and the freed places are filled (ECON-03) |
 | `token_budget` | 500 recalls with budgets from 200 to 8,000 tokens: none over its budget, in the hits or in the plain, markdown or xml block (PERF-06) |
@@ -1048,8 +1052,7 @@ reviewers don't have to find them:
 
 - **Access by relationship is off by default, and its rules are few.** With `[access] authorizer =
   "rebac"` a relationship says who may use a subject ([access by relationship](#access-by-relationship)).
-  The access policies an institution decides on (D-01..D-07) arrive with G28, and following a
-  [link](schema.md#link) to another subject (ACC-06) later in G27.
+  The access policies an institution decides on (D-01..D-07) arrive with G28.
 - **Context providers are tested against mock accounts only.** The connectors for HubSpot,
   Zendesk, Salesforce and Shopify were written from the vendors' public API documentation and
   have not been run against real accounts. The controls around them (principal, gate, erasure,

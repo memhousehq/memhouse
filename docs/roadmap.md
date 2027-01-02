@@ -39,7 +39,7 @@ The code is a working **Standard-shaped** service: one Rust binary on Postgres +
 - hash-chained audit, a deletion ledger, deletion and retention that cascade to derived data;
 - REST, MCP (stdio and HTTP), `memhouse up / init / connect / doctor / export / import`;
 - five templates (personal, coding, support, sales, success);
-- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 135 governance checks;
+- `memhouse bench`: LongMemEval S/M/oracle, LoCoMo, LLM-judged QA with cost tally, and 136 governance checks;
 - the Lite profile (G16): the same engine on one SQLite file, `memhouse up --lite`, backup and restore with the deletion ledger re-applied;
 - conformance kits for every adapter type and a profile suite over REST, MCP and the command line (G15);
 - Python and TypeScript SDKs with lifecycle hooks, embedded Lite bindings for Python and Node, and adapters for the OpenAI Agents SDK and LangGraph (G18), Pydantic AI and LlamaIndex (G23);
@@ -4486,7 +4486,7 @@ hosted checks; what changed:
 - **Deliverables:**
   - [x] relationship store (split from the line below on 2 January 2027)
   - [x] ~~relationship store and~~ change stream; `RebacAuthorizer`
-  - [ ] following a subject link needs a relationship with the linked subject too (ACC-06; added 2 January 2027)
+  - [x] following a subject link needs a relationship with the linked subject too (ACC-06; added 2 January 2027)
   - [x] differential test: the engine's decisions equal a brute-force reference on 10 million generated cases
 - **Done when:** a revocation probe sees denial within 5 s p99; authorization p95 ≤ 10 ms; the guard passes with ReBAC on.
 - **Guard:** T1. **Depends on:** G26.
@@ -4525,6 +4525,11 @@ hosted checks; what changed:
     decision takes up to 1.0 ms (Postgres) and 0.3 ms (Lite) at p95. The first measurement missed the limit (29 ms on Postgres, 163
     ms on Lite): the queries read all of the tenant's relationships, and now start from the names.
   - Open: links (ACC-06), the guard with ReBAC on, queries across subjects.
+- **Progress (2027-01-02, third part):** [links between subjects](api.md#links-between-subjects) through
+  the API (1.19, preview; the table is from schema 1). A link gives no access: the request that follows
+  it is decided like any other. Making and removing one needs writing of the subject that holds it and
+  reading of the other, and a caller is shown only links it could follow. Governance: 136 checks (Lite
+  130 applicable), one new, `subject_links` (14 of 14 cases on both databases).
 
 #### G28 — Access Policy Decision Register
 

@@ -22,6 +22,7 @@ use memhouse_core::admin::{AdvisorReport, EvalRunInfo, EvalSuiteInfo, EvalTrend,
 use memhouse_core::caller::Caller;
 use memhouse_core::error::{self, ErrorBody, ErrorCode};
 use memhouse_core::identity::Identity;
+use memhouse_core::links::{LinkList, LinkRemoved, LinkRequest};
 use memhouse_core::policy::{CompiledPolicy, PolicyDiff, PolicyDiffRequest, PolicySpecRecord, PolicySpecRequest, PolicyStatus, PolicyValidation, RollbackRequest};
 use memhouse_core::relations::{Relationship, RelationshipFilter, RelationshipPage, RelationshipRequest, RelationshipsEnded};
 use memhouse_core::types::*;
@@ -398,6 +399,9 @@ pub fn router(engine: Engine) -> Router {
         .route("/v1/grants/{id}", axum::routing::delete(grant_revoke))
         .route("/v1/relationships", get(relationships).post(relationship_create))
         .route("/v1/relationships/end", post(relationship_end))
+        .route("/v1/links", post(link_create))
+        .route("/v1/links/remove", post(link_remove))
+        .route("/v1/subjects/{subject}/links", get(links))
         .route("/v1/tokens", post(issue_token))
         .route("/v1/whoami", get(whoami))
         // The admin console (G20): sessions, the review queue, principals and keys,
@@ -725,6 +729,18 @@ async fn relationship_create(Who(c): Who, Body(req): Body<RelationshipRequest>) 
 
 async fn relationship_end(Who(c): Who, Body(filter): Body<RelationshipFilter>) -> ApiResult<RelationshipsEnded> {
     Ok(Json(c.relationship_end(&filter).await?))
+}
+
+async fn links(Who(c): Who, PathParam(subject): PathParam<String>) -> ApiResult<LinkList> {
+    Ok(Json(c.links(&subject).await?))
+}
+
+async fn link_create(Who(c): Who, Body(req): Body<LinkRequest>) -> ApiResult<Link> {
+    Ok(Json(c.link_create(&req).await?))
+}
+
+async fn link_remove(Who(c): Who, Body(req): Body<LinkRequest>) -> ApiResult<LinkRemoved> {
+    Ok(Json(c.link_remove(&req).await?))
 }
 
 async fn relabel(Who(c): Who, Body(req): Body<RelabelRequest>) -> ApiResult<Memory> {

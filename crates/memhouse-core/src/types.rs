@@ -619,7 +619,7 @@ pub struct RevalidateResult {
 }
 
 /// A reference from one subject to another (ACC-06), stored with the subject that holds it.
-/// Following it also needs a relationship with the linked subject (enforced from G27).
+/// A caller sees it only if it may read both subjects.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Link {

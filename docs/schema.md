@@ -213,8 +213,8 @@ hash and clears the mark ([coding.md](coding.md)). A writer can't set the marks:
 ## Link
 
 `{tenant, subject, linked_subject, link_type, memory_id?, created_by, created_at}`, unique on
-(tenant, subject, linked_subject, link_type). Held in the subject's own partition. Following a link
-will require a relationship with the linked subject too (G27). Deleting the justifying record
+(tenant, subject, linked_subject, link_type). Held in the subject's own partition. A link gives
+no access, and a caller sees it only if it may read both subjects ([API](api.md#links-between-subjects)). Deleting the justifying record
 deletes the link; erasing either subject deletes it.
 
 ## Policy

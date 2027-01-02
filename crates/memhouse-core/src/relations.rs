@@ -208,7 +208,7 @@ pub struct RelationshipsEnded {
 }
 
 /// A name in a tuple: some text on one line, without the `*` that patterns use elsewhere.
-fn name(field: &str, v: &str) -> anyhow::Result<()> {
+pub(crate) fn name(field: &str, v: &str) -> anyhow::Result<()> {
     if v.is_empty() || v.trim() != v || v.chars().count() > 200 || v.contains('*') || v.chars().any(char::is_control) {
         return Err(error::invalid(format!("{field} is 1 to 200 characters on one line, without '*' and without spaces around it")));
     }

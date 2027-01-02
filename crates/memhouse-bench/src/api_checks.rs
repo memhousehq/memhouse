@@ -466,6 +466,16 @@ async fn contract(api: &mut Api) -> anyhow::Result<Outcome> {
     expect(!found(&gone.body) && found(&kept.body), format!("after the end: {}, ended ones included: {}", gone.body, kept.body));
     let bad = api.post("/v1/relationships/end", json!({"relation": "treats"})).await?;
     expect(bad.status == 400, format!("end by a relation alone: {}", bad.status));
+    // Links between subjects (G27, API 1.19).
+    let to = json!({"subject": "customer:gov-api", "linked_subject": "customer:gov-api-child", "link_type": "subsidiary"});
+    let made = api.post("/v1/links", to.clone()).await?;
+    expect(made.status == 200 && made.body["linked_subject"] == "customer:gov-api-child", format!("link: {} {}", made.status, made.body));
+    let listed = api.call("GET", "/v1/subjects/{subject}/links", "/v1/subjects/customer%3Agov-api/links", None, &[]).await?;
+    expect(listed.status == 200 && listed.body["links"].as_array().is_some_and(|l| l.contains(&made.body)), format!("links: {} {}", listed.status, listed.body));
+    let removed = api.post("/v1/links/remove", to).await?;
+    expect(removed.status == 200 && removed.body["removed"] == true, format!("remove a link: {} {}", removed.status, removed.body));
+    let bad = api.post("/v1/links", json!({"subject": "customer:gov-api", "linked_subject": "customer:gov-api", "link_type": "subsidiary"})).await?;
+    expect(bad.status == 400, format!("a link to itself: {}", bad.status));
     // The admin console (G20, API 1.10): the session, the review queue, principals and keys,
     // evaluation and the profile advisor. Their rules are checked in `console_checks`.
     let login = api.call("POST", "/v1/session", "/v1/session", None, &[]).await?;

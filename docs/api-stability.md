@@ -56,7 +56,9 @@ recall, those two and `mode` as arguments of the MCP `recall` tool, and the erro
 server does, for a request that needs a model when the tenant's model budget is used up; 1.19 added, as preview, the
 [relationships](api.md#relationships) (`GET` and `POST /v1/relationships`, `POST /v1/relationships/end`)
 the `relationship:manage` permission, the headers `x-memhouse-purpose` and `x-memhouse-relationships`,
-and `purpose` and `relationships` in a recall's explanation. Its contract is [`api/openapi.json`](../api/openapi.json), served at
+`purpose` and `relationships` in a recall's explanation, and [links between
+subjects](api.md#links-between-subjects) (`POST /v1/links`, `POST /v1/links/remove`,
+`GET /v1/subjects/{subject}/links`). Its contract is [`api/openapi.json`](../api/openapi.json), served at
 `/v1/openapi.json`.
 
 ## Versions

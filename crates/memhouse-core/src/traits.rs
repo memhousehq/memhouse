@@ -579,6 +579,17 @@ pub trait Store: Send + Sync {
     /// Add a link between two subjects (an existing one is left as it is).
     async fn link_put(&self, link: &Link) -> anyhow::Result<()>;
     async fn links(&self, tenant: &str, subject: &str) -> anyhow::Result<Vec<Link>>;
+    /// Add a link and its audit event, in one transaction, and return it. One that exists (the
+    /// same subjects and type) is returned as stored, and nothing is written. It waits for an
+    /// erasure of either subject that is under way.
+    async fn link_create(&self, _link: &Link, _audit: &crate::intake::AuditEntry) -> anyhow::Result<Link> {
+        anyhow::bail!("this store can't add links through the API")
+    }
+    /// Remove a link and add the audit event, in one transaction; `false`, and nothing written, if
+    /// there is none.
+    async fn link_delete(&self, _tenant: &str, _subject: &str, _linked_subject: &str, _link_type: &str, _audit: &crate::intake::AuditEntry) -> anyhow::Result<bool> {
+        anyhow::bail!("this store can't remove links")
+    }
     /// The stored (request hash, response) for an idempotency key (CORE-06).
     async fn request_get(&self, tenant: &str, key: &str) -> anyhow::Result<Option<(String, serde_json::Value)>>;
     async fn request_put(&self, tenant: &str, key: &str, subject: &str, operation: &str, request_hash: &str, response: &serde_json::Value) -> anyhow::Result<()>;
